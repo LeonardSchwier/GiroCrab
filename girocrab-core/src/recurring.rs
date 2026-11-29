@@ -8,10 +8,11 @@
 //! IBAN, else merchant). Detection looks at the gaps between the bookings of
 //! a group; user decisions live in `recurring_series`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
-use chrono::{Datelike, Duration, Local, Months, NaiveDate};
-use rusqlite::{params, Connection, OptionalExtension};
+use jiff::civil::Date;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::dates::{iso, parse_iso};
 use crate::error::{CoreError, CoreResult};
@@ -74,17 +75,16 @@ impl RecurrenceInterval {
             Self::Custom => None,
         }
     }
-    /// Accepted gap between two bookings (days) and the minimum occurrences.
-    fn gap_bounds(self) -> Option<(i64, i64, usize)> {
-        match self {
-            Self::Monthly => Some((25, 36, 2)),
-            Self::Quarterly => Some((82, 100, 3)),
-            Self::HalfYearly => Some((170, 195, 2)),
-            Self::Yearly => Some((350, 380, 2)),
-            Self::Custom => None,
-        }
-    }
 }
+
+/// The intervals detection looks for, each with its accepted gap between two
+/// bookings (days) and the minimum number of bookings.
+const DETECTABLE: [(RecurrenceInterval, RangeInclusive<i64>, usize); 4] = [
+    (RecurrenceInterval::Monthly, 25..=36, 2),
+    (RecurrenceInterval::Quarterly, 82..=100, 3),
+    (RecurrenceInterval::HalfYearly, 170..=195, 2),
+    (RecurrenceInterval::Yearly, 350..=380, 2),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -176,18 +176,31 @@ const MERCHANT_SEP: &str = "|m:";
 /// An IBAN shared by several known merchants (a payment service, a card clearing
 /// account) keeps them apart: `-iban:X|m:apple` (#615). Merchants guessed from the
 /// counterparty name (`x:…`) are left out, so a payee's spelling can't split a series.
+///
+/// An enriched booking carries its key in `recurrence_key`, built from the bundled
+/// merchant ([`series_key_with`]); a booking without one is keyed by its `merchant`.
 pub fn series_key(b: &Booking) -> String {
+    if !b.recurrence_key.is_empty() {
+        return b.recurrence_key.clone();
+    }
+    series_key_with(b, &b.merchant.key)
+}
+
+/// [`series_key`] with the given merchant key. The booking list passes the bundled
+/// table's key, so the user's merchant changes (#1373) rename a series but never
+/// split or join one, and decisions stored under its key keep applying.
+pub(crate) fn series_key_with(b: &Booking, merchant_key: &str) -> String {
     let dir = if b.amount_cents < 0 { '-' } else { '+' };
     if !b.counterparty_iban.trim().is_empty() {
         let iban = normalize_iban(&b.counterparty_iban);
-        let m = &b.merchant.key;
+        let m = merchant_key;
         if !m.is_empty() && !m.starts_with("x:") {
             return format!("{dir}iban:{iban}{MERCHANT_SEP}{m}");
         }
         return format!("{dir}iban:{iban}");
     }
-    if !b.merchant.key.is_empty() {
-        return format!("{dir}m:{}", b.merchant.key);
+    if !merchant_key.is_empty() {
+        return format!("{dir}m:{merchant_key}");
     }
     let name = b.counterparty.trim().to_lowercase();
     if name.is_empty() {
@@ -236,7 +249,7 @@ pub fn normalize_custom_dates(input: &[String]) -> Vec<String> {
                 (b.parse::<u32>().ok()?, a.parse::<u32>().ok()?)
             };
             // validate against a leap year so 29.02. is accepted
-            NaiveDate::from_ymd_opt(2024, m, d)?;
+            crate::dates::ymd(2024, m, d)?;
             Some(format!("{m:02}-{d:02}"))
         })
         .collect();
@@ -246,21 +259,17 @@ pub fn normalize_custom_dates(input: &[String]) -> Vec<String> {
 }
 
 /// The custom date (MM-DD) in a given year; Feb 29 falls back to Feb 28.
-fn custom_in_year(mmdd: &str, year: i32) -> Option<NaiveDate> {
+fn custom_in_year(mmdd: &str, year: i32) -> Option<Date> {
     let (m, d) = mmdd.split_once('-')?;
     let (m, d) = (m.parse().ok()?, d.parse().ok()?);
-    NaiveDate::from_ymd_opt(year, m, d).or_else(|| NaiveDate::from_ymd_opt(year, m, d - 1))
+    crate::dates::ymd(year, m, d).or_else(|| crate::dates::ymd(year, m, d - 1))
 }
 
 /// First due date strictly after `after`.
-fn next_after(
-    after: NaiveDate,
-    interval: RecurrenceInterval,
-    custom: &[String],
-) -> Option<NaiveDate> {
+fn next_after(after: Date, interval: RecurrenceInterval, custom: &[String]) -> Option<Date> {
     match interval.months() {
-        Some(m) => after.checked_add_months(Months::new(m)),
-        None => (after.year()..=after.year() + 1)
+        Some(m) => after.checked_add(jiff::Span::new().months(m)).ok(),
+        None => (i32::from(after.year())..=i32::from(after.year()) + 1)
             .flat_map(|y| custom.iter().filter_map(move |c| custom_in_year(c, y)))
             .filter(|d| *d > after)
             .min(),
@@ -268,24 +277,22 @@ fn next_after(
 }
 
 /// Classifies the booking dates of one group; `None` = not regular.
-fn detect_interval(dates: &[NaiveDate]) -> Option<RecurrenceInterval> {
+fn detect_interval(dates: &[Date]) -> Option<RecurrenceInterval> {
     if dates.len() < 2 {
         return None;
     }
-    let gaps: Vec<i64> = dates.windows(2).map(|w| (w[1] - w[0]).num_days()).collect();
+    let gaps: Vec<i64> = dates
+        .windows(2)
+        .map(|w| crate::dates::days_between(w[0], w[1]))
+        .collect();
     let med = median(gaps.clone());
-    [
-        RecurrenceInterval::Monthly,
-        RecurrenceInterval::Quarterly,
-        RecurrenceInterval::HalfYearly,
-        RecurrenceInterval::Yearly,
-    ]
-    .into_iter()
-    .find(|i| {
-        let (lo, hi, min_n) = i.gap_bounds().expect("fixed interval");
-        let fitting = gaps.iter().filter(|g| (lo..=hi).contains(*g)).count();
-        (lo..=hi).contains(&med) && dates.len() >= min_n && fitting * 4 >= gaps.len() * 3
-    })
+    DETECTABLE
+        .into_iter()
+        .find(|(_, gap, min_n)| {
+            let fitting = gaps.iter().filter(|g| gap.contains(g)).count();
+            gap.contains(&med) && dates.len() >= *min_n && fitting * 4 >= gaps.len() * 3
+        })
+        .map(|(interval, ..)| interval)
 }
 
 /// Stored user decision for a series key.
@@ -344,7 +351,7 @@ fn amount_close_pct(a: i64, b: i64, percent: i64) -> bool {
 /// Interval of a group of bookings (date-sorted) when it looks recurring.
 fn detect_group(list: &[&Booking]) -> Option<RecurrenceInterval> {
     // one booking per day (split payments / corrections)
-    let mut dates: Vec<NaiveDate> = list
+    let mut dates: Vec<Date> = list
         .iter()
         .filter_map(|b| parse_iso(&b.booking_date))
         .collect();
@@ -401,15 +408,15 @@ fn make_series(
     interval: RecurrenceInterval,
     custom: Vec<String>,
     source: RecurringSource,
-    today: NaiveDate,
+    today: Date,
 ) -> Option<RecurringSeries> {
     let last = *list.last()?;
     let last_date = parse_iso(&last.booking_date)?;
     let next = next_after(last_date, interval, &custom)?;
     // A detected series that missed two cycles has ended (contract cancelled).
     if source == RecurringSource::Detected {
-        let cycle = (next - last_date).num_days();
-        if (today - last_date).num_days() > cycle * 2 + 7 {
+        let cycle = crate::dates::days_between(last_date, next);
+        if crate::dates::days_between(last_date, today) > cycle * 2 + 7 {
             return None;
         }
     }
@@ -438,11 +445,36 @@ fn make_series(
     })
 }
 
+/// An amount cluster of one payee that looks like a series: sub key, bookings, interval.
+type Found<'a> = (String, Vec<&'a Booking>, RecurrenceInterval);
+
+/// Calendar months (`YYYY-MM`) with a booking of the cluster.
+fn booked_months<'a>(cluster: &[&'a Booking]) -> HashSet<&'a str> {
+    cluster
+        .iter()
+        .filter_map(|b| b.booking_date.get(..7))
+        .collect()
+}
+
+/// Do two clusters run side by side (both booked in at least two of the same
+/// months)? Then they are separate contracts of one payee, not one series (#2025).
+/// A price change, even back to an earlier amount, never charges both amounts in
+/// the same months, so it stays one series.
+/// Only pairs with at least one live cluster count (`live[n]` for `found[n]`):
+/// two ended clusters expire anyway and must not hide an ongoing recurrence.
+fn concurrent(found: &[Found<'_>], live: &[bool]) -> bool {
+    let months: Vec<HashSet<&str>> = found.iter().map(|(_, c, _)| booked_months(c)).collect();
+    (0..months.len()).any(|n| {
+        (n + 1..months.len())
+            .any(|m| (live[n] || live[m]) && months[n].intersection(&months[m]).nth(1).is_some())
+    })
+}
+
 /// Builds all series from bookings (any order) and the stored decisions.
 fn build_series(
     bookings: &[Booking],
     stored: &HashMap<String, Stored>,
-    today: NaiveDate,
+    today: Date,
 ) -> Vec<RecurringSeries> {
     let mut groups: HashMap<String, Vec<&Booking>> = HashMap::new();
     for b in bookings {
@@ -469,7 +501,35 @@ fn build_series(
                 today,
             )),
             None => {
-                if let Some(i) = detect_group(&list) {
+                let found: Vec<Found<'_>> = amount_clusters(&list)
+                    .into_iter()
+                    .filter_map(|c| {
+                        let med = median(c.iter().map(|b| b.amount_cents.abs()).collect());
+                        let i = detect_group(&c)?;
+                        Some((format!("{key}#{med}"), c, i))
+                    })
+                    .collect();
+                let live: Vec<bool> = found
+                    .iter()
+                    .map(|(sub, c, i)| {
+                        make_series(
+                            sub.clone(),
+                            &key,
+                            c,
+                            *i,
+                            Vec::new(),
+                            RecurringSource::Detected,
+                            today,
+                        )
+                        .is_some()
+                    })
+                    .collect();
+                let whole = if concurrent(&found, &live) {
+                    None
+                } else {
+                    detect_group(&list)
+                };
+                if let Some(i) = whole {
                     out.extend(make_series(
                         key.clone(),
                         &key,
@@ -481,23 +541,19 @@ fn build_series(
                     ));
                     continue;
                 }
-                for cluster in amount_clusters(&list) {
-                    let med = median(cluster.iter().map(|b| b.amount_cents.abs()).collect());
-                    let sub = format!("{key}#{med}");
+                for (sub, cluster, i) in found {
                     if decision(stored, &sub).is_some_and(|s| s.ignored) {
                         continue;
                     }
-                    if let Some(i) = detect_group(&cluster) {
-                        out.extend(make_series(
-                            sub,
-                            &key,
-                            &cluster,
-                            i,
-                            Vec::new(),
-                            RecurringSource::Detected,
-                            today,
-                        ));
-                    }
+                    out.extend(make_series(
+                        sub,
+                        &key,
+                        &cluster,
+                        i,
+                        Vec::new(),
+                        RecurringSource::Detected,
+                        today,
+                    ));
                 }
             }
         }
@@ -572,20 +628,34 @@ fn month_items(
         open_income_cents: 0,
         booked_expense_cents: 0,
     };
-    let Some(start) = NaiveDate::from_ymd_opt(year, month, 1) else {
+    let Some(start) = crate::dates::ymd(year, month, 1) else {
         return ov;
     };
-    let end = start
-        .checked_add_months(Months::new(1))
-        .map(|d| d - Duration::days(1))
-        .unwrap_or(start);
+    let end = start.last_of_month();
     let prefix = format!("{year:04}-{month:02}");
     let in_month: Vec<&Booking> = bookings
         .iter()
         .filter(|b| b.booking_date.starts_with(&prefix))
         .collect();
+    // A booking that matches several series of one payee (their amount ranges
+    // overlap) counts once: for the series with the closest amount.
+    let owner: HashMap<i64, &str> = in_month
+        .iter()
+        .filter_map(|b| {
+            series
+                .iter()
+                .filter(|s| series_matches(s, b))
+                .min_by_key(|s| (i128::from(b.amount_cents) - i128::from(s.amount_cents)).abs())
+                .map(|s| (b.id, s.series_key.as_str()))
+        })
+        .collect();
     for s in series {
-        let booked: Vec<&&Booking> = in_month.iter().filter(|b| series_matches(s, b)).collect();
+        let booked: Vec<&&Booking> = in_month
+            .iter()
+            .filter(|b| {
+                owner.get(&b.id).is_some_and(|k| *k == s.series_key) && series_matches(s, b)
+            })
+            .collect();
         if !booked.is_empty() {
             for b in booked {
                 ov.items.push(RecurringMonthItem {
@@ -639,11 +709,11 @@ fn month_items(
 }
 
 impl Vault {
-    fn recurring_input(&self, account_ids: Vec<i64>) -> CoreResult<(Vec<Booking>, NaiveDate)> {
-        let today = Local::now().date_naive();
+    fn recurring_input(&self, account_ids: Vec<i64>) -> CoreResult<(Vec<Booking>, Date)> {
+        let today = crate::dates::today();
         let filter = BookingFilter {
             account_ids,
-            date_from: Some(iso(today - Duration::days(LOOKBACK_DAYS))),
+            date_from: Some(iso(today - crate::dates::days(LOOKBACK_DAYS))),
             ..Default::default()
         };
         Ok((self.collect_bookings(&*self.db()?, &filter)?, today))
@@ -868,7 +938,7 @@ const DUPLICATE_WINDOW_DAYS: i64 = 3;
 /// [`DUPLICATE_WINDOW_DAYS`]; the second one is not used for the price comparison.
 /// Result is sorted by booking date, then counterparty.
 pub fn detect_price_increases(series: &[(String, String, i64)]) -> Vec<PriceIncreaseAlert> {
-    let mut groups: HashMap<String, (String, Vec<(NaiveDate, i64)>)> = HashMap::new();
+    let mut groups: HashMap<String, (String, Vec<(Date, i64)>)> = HashMap::new();
     for (name, date, cents) in series {
         let key = name.trim().to_lowercase();
         let Some(d) = parse_iso(date) else { continue };
@@ -885,32 +955,35 @@ pub fn detect_price_increases(series: &[(String, String, i64)]) -> Vec<PriceIncr
     let mut alerts = Vec::new();
     for (name, mut list) in groups.into_values() {
         list.sort();
-        let mut unique: Vec<(NaiveDate, i64)> = Vec::new();
+        let mut unique: Vec<(Date, i64)> = Vec::new();
         for (d, amount) in list {
-            if let Some(&(pd, pa)) = unique.last() {
-                if pa == amount && (d - pd).num_days() <= DUPLICATE_WINDOW_DAYS {
-                    alerts.push(PriceIncreaseAlert {
-                        counterparty: name.clone(),
-                        previous_cents: amount,
-                        new_cents: amount * 2,
-                        increase_cents: amount,
-                        booking_date: iso(d),
-                    });
-                    continue;
-                }
+            if let Some(&(pd, pa)) = unique.last()
+                && pa == amount
+                && crate::dates::days_between(pd, d) <= DUPLICATE_WINDOW_DAYS
+            {
+                alerts.push(PriceIncreaseAlert {
+                    counterparty: name.clone(),
+                    previous_cents: amount,
+                    new_cents: amount * 2,
+                    increase_cents: amount,
+                    booking_date: iso(d),
+                });
+                continue;
             }
             unique.push((d, amount));
         }
-        if let [.., a, b, c] = unique.as_slice() {
-            if a.1 == b.1 && c.1 > b.1 && c.1 <= b.1 * 2 {
-                alerts.push(PriceIncreaseAlert {
-                    counterparty: name.clone(),
-                    previous_cents: b.1,
-                    new_cents: c.1,
-                    increase_cents: c.1 - b.1,
-                    booking_date: iso(c.0),
-                });
-            }
+        if let [.., a, b, c] = unique.as_slice()
+            && a.1 == b.1
+            && c.1 > b.1
+            && c.1 <= b.1 * 2
+        {
+            alerts.push(PriceIncreaseAlert {
+                counterparty: name.clone(),
+                previous_cents: b.1,
+                new_cents: c.1,
+                increase_cents: c.1 - b.1,
+                booking_date: iso(c.0),
+            });
         }
     }
     alerts.sort_by(|a, b| {
@@ -1057,11 +1130,15 @@ mod tests {
             creditor_id: String::new(),
             external_id: String::new(),
             tags: Vec::new(),
+            refund_marker: "none".into(),
+            refund_cents: 0,
+            refunded_cents: 0,
+            split_count: 0,
         }
     }
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 11, 11).unwrap()
+    fn today() -> Date {
+        jiff::civil::date(2026, 11, 11)
     }
 
     #[test]
@@ -1115,6 +1192,100 @@ mod tests {
         assert!(build_series(&w, &HashMap::new(), today()).is_empty());
     }
 
+    // #2025: two contracts of one payee with different amounts stay two series;
+    // a price change stays one.
+    #[test]
+    fn concurrent_contracts_of_one_payee_stay_separate() {
+        let iban = "DE02120300000000202051";
+        let mut b = Vec::new();
+        for (n, m) in ["2026-08", "2026-09", "2026-10", "2026-11"]
+            .iter()
+            .enumerate()
+        {
+            b.push(bk(
+                10 + n as i64,
+                &format!("{m}-05"),
+                -1250,
+                iban,
+                "Versicherung",
+            ));
+            b.push(bk(
+                20 + n as i64,
+                &format!("{m}-12"),
+                -8900,
+                iban,
+                "Versicherung",
+            ));
+        }
+        let s = build_series(&b, &HashMap::new(), today());
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert!(s.iter().all(|x| x.amount_specific));
+    }
+
+    #[test]
+    fn price_change_stays_one_series() {
+        let iban = "DE02120300000000202051";
+        let b = vec![
+            bk(1, "2026-07-05", -999, iban, "Streaming"),
+            bk(2, "2026-08-05", -999, iban, "Streaming"),
+            bk(3, "2026-09-05", -1199, iban, "Streaming"),
+            bk(4, "2026-10-05", -1199, iban, "Streaming"),
+            bk(5, "2026-11-05", -1199, iban, "Streaming"),
+        ];
+        let s = build_series(&b, &HashMap::new(), today());
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert!(!s[0].amount_specific, "{s:?}");
+        assert_eq!(s[0].occurrences, 5, "{s:?}");
+    }
+
+    /// A price that goes back to an earlier amount: the old amount's cluster
+    /// encloses the new one in time, but no month carries both, so it stays one series.
+    #[test]
+    fn price_returning_to_an_earlier_amount_stays_one_series() {
+        let iban = "DE02120300000000202051";
+        let mut b = Vec::new();
+        for (n, m) in (1..=11).enumerate() {
+            let cents = if (6..=10).contains(&m) { -1200 } else { -1000 };
+            b.push(bk(
+                n as i64,
+                &format!("2026-{m:02}-05"),
+                cents,
+                iban,
+                "Versicherung",
+            ));
+        }
+        let s = build_series(&b, &HashMap::new(), today());
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert!(!s[0].amount_specific, "{s:?}");
+        assert_eq!(s[0].occurrences, 11, "{s:?}");
+        assert_eq!(s[0].next_due, "2026-12-05");
+    }
+
+    /// Two contracts on the same day whose amounts lie within each other's ±15 %:
+    /// two series, but each booking counts once in the month overview.
+    #[test]
+    fn concurrent_contracts_count_each_booking_once() {
+        let iban = "DE02120300000000202051";
+        let mut b = Vec::new();
+        for (n, m) in ["2026-08", "2026-09", "2026-10", "2026-11"]
+            .iter()
+            .enumerate()
+        {
+            b.push(bk(1 + n as i64, &format!("{m}-05"), -1000, iban, "Verein"));
+            b.push(bk(11 + n as i64, &format!("{m}-05"), -1120, iban, "Verein"));
+        }
+        let s = build_series(&b, &HashMap::new(), today());
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert!(s.iter().all(|x| x.amount_specific && x.occurrences == 4));
+        let ov = month_items(&s, &b, 2026, 11);
+        assert_eq!(ov.booked_expense_cents, 2_120);
+        assert_eq!(ov.items.len(), 2);
+        assert!(ov.items.iter().all(|i| i.booked));
+        let mut ids: Vec<i64> = ov.items.iter().filter_map(|i| i.booking_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![4, 14]);
+    }
+
     #[test]
     fn two_monthly_bookings_need_matching_amounts() {
         let v = vec![
@@ -1146,9 +1317,10 @@ mod tests {
         v.push(bk(20, "2026-10-02", -129_900, "", "Apple")); // one-off purchase
         let s = build_series(&v, &HashMap::new(), today());
         assert_eq!(s.len(), 2, "{s:?}");
-        assert!(s
-            .iter()
-            .all(|x| x.amount_specific && x.base_key == s[0].base_key));
+        assert!(
+            s.iter()
+                .all(|x| x.amount_specific && x.base_key == s[0].base_key)
+        );
         assert!(s[0].series_key.starts_with(&s[0].base_key) && s[0].series_key.contains('#'));
         let ov = month_items(&s, &v, 2026, 11);
         assert_eq!(ov.booked_expense_cents, 299);
@@ -1325,7 +1497,7 @@ mod tests {
         assert_eq!(c, vec!["02-29", "03-15", "08-15"]);
         assert_eq!(
             custom_in_year("02-29", 2027),
-            NaiveDate::from_ymd_opt(2027, 2, 28)
+            crate::dates::ymd(2027, 2, 28)
         );
     }
 
@@ -1415,9 +1587,7 @@ mod vault_tests {
         let dir = std::env::temp_dir().join(format!("gc-recurring-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let v = Vault::open(dir.join("v.db").to_string_lossy().into(), vec![7u8; 32]).unwrap();
-        let d = (Local::now().date_naive() - Duration::days(10))
-            .format("%Y-%m-%d")
-            .to_string();
+        let d = crate::dates::iso(crate::dates::today() - crate::dates::days(10));
         let id = {
             let c = v.db().unwrap();
             c.execute("INSERT INTO account_groups(name) VALUES ('G')", [])
@@ -1436,9 +1606,10 @@ mod vault_tests {
             c.last_insert_rowid()
         };
         assert!(v.list_recurring(vec![]).unwrap().is_empty());
-        assert!(v
-            .mark_booking_recurring(id, RecurrenceInterval::Custom, vec![])
-            .is_err());
+        assert!(
+            v.mark_booking_recurring(id, RecurrenceInterval::Custom, vec![])
+                .is_err()
+        );
         v.mark_booking_recurring(id, RecurrenceInterval::Quarterly, vec![])
             .unwrap();
         let s = v.list_recurring(vec![]).unwrap();
@@ -1464,9 +1635,7 @@ mod vault_tests {
         let dir = std::env::temp_dir().join(format!("gc-recurring-615-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let v = Vault::open(dir.join("v.db").to_string_lossy().into(), vec![7u8; 32]).unwrap();
-        let d = (Local::now().date_naive() - Duration::days(10))
-            .format("%Y-%m-%d")
-            .to_string();
+        let d = crate::dates::iso(crate::dates::today() - crate::dates::days(10));
         let id = {
             let c = v.db().unwrap();
             c.execute("INSERT INTO account_groups(name) VALUES ('G')", [])

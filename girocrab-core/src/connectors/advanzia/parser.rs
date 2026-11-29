@@ -80,7 +80,7 @@ fn parse(raw: &str) -> CoreResult<Vec<Entry>> {
             .as_str()
             .and_then(|s| s.get(..10))
             .ok_or_else(|| invalid("Ungültiges Buchungsdatum."))?;
-        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        jiff::civil::Date::strptime("%Y-%m-%d", date)
             .map_err(|_| invalid("Ungültiges Buchungsdatum."))?;
         let text = |key: &str| v[key].as_str().map(str::trim).filter(|s| !s.is_empty());
         let name = text("merchantName")
@@ -138,6 +138,13 @@ pub(super) fn parse_captures(bodies: &[String]) -> CoreResult<Vec<Entry>> {
         }
     }
     let mut result: Vec<_> = entries.into_values().collect();
-    result.sort_by(|a, b| a.date.cmp(&b.date).then(a.id.cmp(&b.id)));
+    // The reconciler expects holds to precede their postings in storage. Put
+    // same-day holds first when the bank supplies both in a single capture.
+    result.sort_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then(b.pending.cmp(&a.pending))
+            .then(a.id.cmp(&b.id))
+    });
     Ok(result)
 }

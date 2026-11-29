@@ -8,10 +8,35 @@ extension AppModel {
     /// Starts a sync (or the login it needs) once the banking policy is fresh
     /// and allows this login; otherwise explains why not.
     func requestSync(_ connection: BankConnection) {
+        // iOS: the main view presents what a sync asks or reports (PIN, TAN, setup form,
+        // browser login, error), and none of it can appear over the Einstellungen sheet
+        // (#1831). Close the sheet; the sync starts once it is gone.
+        if showSettings {
+            let id = connection.id
+            let current = vault
+            // What this request asked for besides the bookings (statements, Postbox, one
+            // account): another login's sync while the sheet closes would clear it.
+            let statements = statementsAccountID
+            let statementsBefore = statementsCountBefore
+            let postbox = postboxConnectionID
+            let accountOnly = syncAccountID
+            afterSettingsDismiss = { [weak self] in
+                // locked or another vault meanwhile: the id may name another login there
+                guard let self, let current, self.vault === current,
+                      let c = self.connections.first(where: { $0.id == id }) else { return }
+                // startSync still drops a target that is not of exactly this login
+                self.statementsAccountID = statements
+                self.statementsCountBefore = statementsBefore
+                self.postboxConnectionID = postbox
+                self.syncAccountID = accountOnly
+                self.requestSync(c)
+            }
+            showSettings = false
+            return
+        }
         withFreshBankingPolicy { [self] in
             if let gate = bankingGate(for: connection) {
-                statementsAccountID = nil
-                postboxConnectionID = nil
+                clearSyncTargets()
                 if syncBatchTotal > 1, !gate.all {
                     // A lock published while "Alle abrufen" runs: skip this
                     // login, go on with the rest, name it in the closing notice.
@@ -27,12 +52,44 @@ extension AppModel {
         }
     }
 
+    /// The Einstellungen sheet is gone (its `onDismiss`): starts the sync that waited for it.
+    func settingsDismissed() {
+        let next = afterSettingsDismiss
+        afterSettingsDismiss = nil
+        next?()
+    }
+
     private func requestSyncChecked(_ connection: BankConnection) {
+        // Bitcoin Core on a Mac without a node (the vault came over iCloud): not fetched here,
+        // its balance comes from the Mac running the node
+        if connection.connector == .bitcoinCore, !isDemo,
+           !BitcoinCoreDatadir.nodeOnThisMac(configured: settingEntry(BitcoinCoreDatadir.key)?.value) {
+            toast = String(localized: "\(connection.displayName): wird per iCloud-Sync vom Mac mit Bitcoin Core aktualisiert.")
+            syncNextInQueue()
+            return
+        }
+        // Bitcoin Core: the data directory Bitcoin-Qt uses, unless one is set (stored, so it
+        // shows in the connection's settings and can be changed there)
+        if connection.connector == .bitcoinCore, !isDemo, settingEntry(BitcoinCoreDatadir.key)?.hasValue != true,
+           let dir = BitcoinCoreDatadir.detected() {
+            saveSetting(BitcoinCoreDatadir.key, dir)
+        }
         if connection.connector == .advanzia, !isDemo, !Self.isMagicDemoLogin(connection.loginName) {
             startAdvanzia(connection); return
         }
+        // Finpension: no sync, the export file is imported from the connection's sheet.
+        if usesFileImport(connection) {
+            resetSyncBatch()
+            toast = String(localized: "\(connection.displayName): Bitte den Export in den Einstellungen der Verbindung importieren.")
+            return
+        }
         // Amex / Amazon Visa: embedded web-portal login (no API keys needed).
         if usesPortal(connection) {
+            // in "Alle Konten abrufen" closing the window goes on with the next login
+            if syncBatchTotal > 0 {
+                portalBatchConnectionID = connection.id
+                portalBatchOpenedAt = Int64(Date().timeIntervalSince1970)
+            }
             webLoginConnection = connection
             return
         }
@@ -43,7 +100,7 @@ extension AppModel {
             webLoginConnection = connection
             return
         }
-        if !isDemo, let st = connectionStatus(connection.id), (st.hasPin || (connection.connector == .tradeRepublic && st.hasSession)),
+        if !isDemo, let st = connectionStatus(connection.id), (st.hasPin || ([.tradeRepublic, .kontist].contains(connection.connector) && st.hasSession)),
            missingSettings(for: connection).isEmpty {
             startSync(connection, secret: "")
             return
@@ -63,18 +120,118 @@ extension AppModel {
         }
     }
 
+    /// "Abrufen" of a login: all its accounts, also after an earlier
+    /// "<Konto> abrufen" of it ended in an error.
+    func requestFullSync(_ connection: BankConnection) {
+        syncAccountID = nil
+        requestSync(connection)
+    }
+
+    /// "<Konto> abrufen": only this account of its login (#1124). Login
+    /// prompts and retries of this sync keep to it.
+    func requestSyncAccount(_ account: Account) {
+        guard syncingConnectionID == nil, !account.isArchived, let cid = account.connectionId,
+              let connection = connections.first(where: { $0.id == cid }) else { return }
+        if supportsAccountSync(connection) { syncAccountID = account.id }
+        requestSync(connection)
+    }
+
+    /// Logins with their own flow (web portal, file import, Advanzia) fetch
+    /// everything, also for "<Konto> abrufen".
+    func supportsAccountSync(_ connection: BankConnection) -> Bool {
+        !usesPortal(connection) && !usesFileImport(connection) && connection.connector != .advanzia
+    }
+
+    /// Whether the sidebar shows `account` as being fetched: its login syncs,
+    /// and the sync is not limited to another of its accounts (#1572).
+    func isSyncing(_ account: Account) -> Bool {
+        guard let cid = syncingConnectionID, cid == account.connectionId else { return false }
+        return syncingAccountID == nil || syncingAccountID == account.id
+    }
+
     func requestSyncAll() {
-        // portal connections need an interactive login – not part of "sync all"
-        // logins whose accounts are all archived are not asked at all
-        requestSyncBatch { [self] in connections.filter { !usesPortal($0) && !$0.allAccountsArchived } }
+        requestSyncBatch { [self] in syncAllConnections() }
+    }
+
+    /// Setting key per login: "Alle Konten abrufen" also opens this login's browser sign-in.
+    static func syncAllPortalKey(_ connectionID: Int64) -> String { "sync.all_includes_portal.\(connectionID)" }
+
+    /// A login that signs in through a browser window (card portal, …) and can join
+    /// "Alle Konten abrufen" when switched on in its sheet (Abruf). Advanzia runs its own
+    /// workflow, which does not report back to the batch.
+    func offersSyncAllPortal(_ connection: BankConnection) -> Bool {
+        usesPortal(connection) && !usesFileImport(connection) && connection.connector != .advanzia
+    }
+
+    /// Off by default; stored in the vault like the login's sync interval.
+    func syncAllIncludesPortal(_ id: Int64) -> Bool {
+        revealSetting(Self.syncAllPortalKey(id)) == "1"
+    }
+
+    @discardableResult
+    func setSyncAllIncludesPortal(_ id: Int64, _ on: Bool) -> Bool {
+        guard let vault, connections.contains(where: { $0.id == id && offersSyncAllPortal($0) }) else { return false }
+        do {
+            try vault.setSetting(key: Self.syncAllPortalKey(id), value: on ? "1" : "")
+            return true
+        } catch {
+            errorMessage = describe(error)
+            return false
+        }
+    }
+
+    /// The logins of "Alle Konten abrufen" in order: those that sync unattended first, then
+    /// the browser-login ones switched on for it, each opening its window in turn.
+    func syncAllConnections() -> [BankConnection] {
+        let live = connections.filter { !$0.allAccountsArchived }
+        let unattended = live.filter { supportsSyncSchedule($0) && syncSchedule($0.id) != AutoSync.never }
+        return unattended + live.filter { offersSyncAllPortal($0) && syncAllIncludesPortal($0.id) }
+    }
+
+    /// A browser login opened by "Alle Konten abrufen" was closed (imported or closed
+    /// without import): on with the next login, unless a sync runs meanwhile. Closed without
+    /// an import (the login was not fetched since its window opened), it is named in the
+    /// closing "Übersprungen" notice like a skipped PIN or setup prompt.
+    func continueSyncBatchAfterPortal(generation: Int, connection: BankConnection, openedAt: Int64) {
+        guard generation == syncBatchGeneration, syncingConnectionID == nil, syncBatchTotal > 0 else { return }
+        let id = connection.id
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // -1: never fetched, or the vault is gone
+            let lastSync = (try? await self.vaultOffMain {
+                try $0.listBankConnections().first { $0.id == id }?.lastSyncUnix ?? -1
+            }) ?? -1
+            guard generation == self.syncBatchGeneration, self.syncingConnectionID == nil,
+                  self.syncBatchTotal > 0 else { return }
+            if lastSync < openedAt { self.syncBatchSkipped.append(connection.displayName) }
+            self.syncNextInQueue()
+        }
+    }
+
+    /// A portal login of the batch the banking policy blocks: skipped and named at the end.
+    func skipPortalInSyncBatch(_ connection: BankConnection) {
+        guard syncBatchTotal > 0 else { return }
+        syncBatchSkipped.append(String(localized: "\(connection.displayName) (Sicherheitssperre)"))
+        // only this batch goes on: "Alle abbrechen" or a new batch meanwhile own the queue
+        let generation = syncBatchGeneration
+        Task { @MainActor [weak self] in
+            guard let self, generation == self.syncBatchGeneration else { return }
+            self.syncNextInQueue()
+        }
+    }
+
+    /// The sheet shows the batch's progress and "Alle abbrechen" (RootView).
+    func isPortalInSyncBatch(_ connection: BankConnection) -> Bool {
+        portalBatchConnectionID == connection.id && syncBatchProgress != nil
     }
 
     /// "Konten abrufen" in a group's menu: the logins behind the group's
-    /// accounts, subgroups included, each once – as "Alle abrufen" would.
+    /// accounts, subgroups included, each once – as "Alle abrufen" would, but never the
+    /// logins with a browser sign-in (those join only "Alle Konten abrufen", when chosen).
     func groupSyncConnections(_ group: UserGroup) -> [BankConnection] {
         let ids = Set(userGroupSubtree(group.uuid).flatMap(\.accounts)
             .filter { !$0.isArchived }.compactMap(\.connectionId))
-        return connections.filter { ids.contains($0.id) && !usesPortal($0) }
+        return connections.filter { ids.contains($0.id) && !usesPortal($0) && !usesFileImport($0) }
     }
 
     func requestSyncGroup(_ group: UserGroup) {
@@ -84,7 +241,7 @@ extension AppModel {
     /// What a pull-to-refresh starts besides the iCloud merge.
     enum RefreshSyncAction: Equatable {
         case none
-        case connection(Int64)
+        case account(Int64)
         case group(String)
         case all
     }
@@ -95,10 +252,10 @@ extension AppModel {
     func refreshSyncAction() -> RefreshSyncAction {
         switch sidebarSelection {
         case .account(let id):
-            guard let cid = allAccounts.first(where: { $0.id == id })?.connectionId,
-                  let c = connections.first(where: { $0.id == cid }),
-                  !usesPortal(c), !c.allAccountsArchived else { return .none }
-            return .connection(cid)
+            guard let account = accountsByID[id], !account.isArchived,
+                  let c = connections.first(where: { $0.id == account.connectionId }),
+                  !usesPortal(c), !usesFileImport(c) else { return .none }
+            return .account(id)
         case .userGroup(let uuid) where !uuid.isEmpty:
             return .group(uuid)
         case .documents, .wealth:
@@ -126,9 +283,9 @@ extension AppModel {
         if let hook = refreshSyncOverride { hook(action); return }
         switch action {
         case .none: return
-        case .connection(let id):
-            guard let c = connections.first(where: { $0.id == id }) else { return }
-            requestSync(c)
+        case .account(let id):
+            guard let account = accountsByID[id] else { return }
+            requestSyncAccount(account)
         case .group(let uuid):
             guard let g = userGroups.first(where: { $0.uuid == uuid }) else { return }
             requestSyncGroup(g)
@@ -145,7 +302,9 @@ extension AppModel {
         // the banking policy check may delay the start a moment
         try? await Task.sleep(for: .milliseconds(150))
         while !Task.isCancelled, waited < 600 {
+            // an error alert of "Alle abrufen" waits for the user too (#1041)
             let prompting = pendingLogin != nil || setupRequest != nil || webLoginConnection != nil || activeChallenge != nil
+                || errorMessage != nil
             if prompting || (syncingConnectionID == nil && syncQueue.isEmpty) { return }
             try? await Task.sleep(for: .milliseconds(200))
             waited += 1
@@ -154,10 +313,11 @@ extension AppModel {
 
     /// Runs `logins` one after another; read once the banking policy is fresh.
     private func requestSyncBatch(_ logins: @escaping @MainActor () -> [BankConnection]) {
-        guard syncingConnectionID == nil else { return }
+        // a batch waiting for its browser login keeps its queue: no second batch over it
+        guard syncingConnectionID == nil, portalBatchConnectionID == nil else { return }
         refreshAssetPrices()
         withFreshBankingPolicy { [self] in
-            guard syncingConnectionID == nil else { return }
+            guard syncingConnectionID == nil, portalBatchConnectionID == nil else { return }
             let batch = logins()
             // Logins the banking policy blocks are skipped and named at the end.
             let blocked = batch.filter { bankingGate(for: $0) != nil }
@@ -168,9 +328,11 @@ extension AppModel {
                 }
                 return
             }
+            syncBatchGeneration &+= 1
             syncQueue = Array(allowed.dropFirst())
             syncBatchTotal = allowed.count
             syncBatchSkipped = blocked.map { String(localized: "\($0.displayName) (Sicherheitssperre)") }
+            syncAccountID = nil
             requestSyncChecked(head)
         }
     }
@@ -197,8 +359,7 @@ extension AppModel {
         let s = activeSession
         activeSession = nil
         activeChallenge = nil
-        statementsAccountID = nil
-        postboxConnectionID = nil
+        clearSyncTargets()
         syncGeneration &+= 1
         let generation = syncGeneration
         Task {
@@ -219,7 +380,8 @@ extension AppModel {
     func cancelAllSync() {
         advanziaWorkflow?.cancel()
         setupRequest = nil
-        webLoginConnection = nil   // in a batch only the Trade Republic login
+        portalBatchConnectionID = nil  // closing the window below must not go on with the batch
+        webLoginConnection = nil   // in a batch the Trade Republic login or a portal login
         cancelSync()
     }
 
@@ -240,6 +402,8 @@ extension AppModel {
     /// "Abbrechen" / "Überspringen" in the Trade Republic browser login.
     func cancelWebLogin() {
         let c = webLoginConnection
+        // the skip below goes on with the batch, not the closed window
+        if c?.id == portalBatchConnectionID { portalBatchConnectionID = nil }
         webLoginConnection = nil
         skipPrompt(for: c)
     }
@@ -250,30 +414,61 @@ extension AppModel {
     private func skipPrompt(for connection: BankConnection?) {
         // A cancelled "Kontoauszüge abrufen" must never carry over to the next
         // sync – it would send that login's PIN for another bank's account.
-        statementsAccountID = nil
-        postboxConnectionID = nil
+        clearSyncTargets()
         guard syncBatchTotal > 1 else { resetSyncBatch(); return }
         if let name = connection?.displayName { syncBatchSkipped.append(name) }
         syncNextInQueue()
     }
 
     func resetSyncBatch() {
+        syncBatchGeneration &+= 1
         syncQueue = []
         syncBatchTotal = 0
         syncBatchSkipped = []
+        portalBatchConnectionID = nil
     }
 
-    /// Toast suffix of a sync with the comdirect PostBox (#838).
-    static func postboxNote(_ s: SyncSummary) -> String {
+    /// Errors answered with a prompt (setup form, browser login, FinTS registration)
+    /// instead of a failure: in "Alle abrufen" the batch waits for the prompt, whose
+    /// "Überspringen" goes on with the next login (#1041). The Trade Republic PIN
+    /// prompt (#1128) depends on the login, so `finishSync` handles it before this.
+    nonisolated static func errorOpensPrompt(_ error: Error) -> Bool {
+        if isMissingProductID(error) { return true }
+        guard let ce = error as? CoreError else { return false }
+        switch ce {
+        case .BrowserLoginRequired, .MissingSetting: return true
+        default: return false
+        }
+    }
+
+    /// Toast suffix of a sync with the comdirect Postbox (#838) or the
+    /// Consorsbank Online-Archiv (#1024).
+    static func postboxNote(_ s: SyncSummary, _ c: BankConnection) -> String {
+        if c.connector == .finTsGeneric, c.bankCode == "76030080" {
+            guard let n = s.postboxDocuments else {
+                return String(localized: "Online-Archiv nicht abgerufen. Bitte PIN und Freigabe in der Consorsbank App prüfen.")
+            }
+            return n == 0
+                ? String(localized: "keine neuen Dokumente aus dem Online-Archiv")
+                : String(localized: "\(n) neue Dokumente aus dem Online-Archiv")
+        }
         guard let n = s.postboxDocuments else {
-            return String(localized: "PostBox nicht abgerufen. Bitte Client-ID und Client-Secret der comdirect-API prüfen.")
+            return String(localized: "Postbox nicht abgerufen. Bitte Client-ID und Client-Secret der comdirect-API prüfen.")
         }
         return n == 0
-            ? String(localized: "keine neuen PostBox-Dokumente")
-            : String(localized: "\(n) neue PostBox-Dokumente")
+            ? String(localized: "keine neuen Postbox-Dokumente")
+            : String(localized: "\(n) neue Postbox-Dokumente")
     }
 
-    /// Toast suffix: new bookings the bank delivered for archived accounts (not stored).
+    /// Shown after a sync that left history for the next one.
+    static func historyNote(_ s: SyncSummary) -> String {
+        guard s.historyIncomplete else { return "" }
+        let progress = HistoryProgress(remaining: Int(s.historyRemaining), total: Int(s.historyTotal)).text
+        return " · " + String(localized: "Historie noch nicht vollständig – bitte noch einmal abrufen")
+            + (progress.isEmpty ? "" : " (\(progress))")
+    }
+
+    /// Toast suffix for bookings the bank delivered for archived accounts.
     static func skippedArchivedNote(_ s: SyncSummary) -> String {
         s.transactionsSkippedArchived == 0 ? "" : " · " + String(localized: "\(s.transactionsSkippedArchived) Buchungen archivierter Konten übersprungen")
     }
@@ -300,6 +495,24 @@ extension AppModel {
         resetSyncBatch()
     }
 
+    /// Forgets what the next sync was asked to fetch besides (or instead of)
+    /// the login's bookings: statements, Postbox, one account.
+    func clearSyncTargets() {
+        statementsAccountID = nil
+        postboxConnectionID = nil
+        syncAccountID = nil
+    }
+
+    /// `accountID` when it is an account of exactly this login.
+    private func account(_ accountID: Int64?, of connection: BankConnection) -> Int64? {
+        accountID.flatMap { accountsByID[$0]?.connectionId == connection.id ? $0 : nil }
+    }
+
+    /// Like `account(_:of:)`, and never in a scheduled sync.
+    private func ownAccount(_ accountID: Int64?, of connection: BankConnection) -> Int64? {
+        quietSyncConnectionID == connection.id ? nil : account(accountID, of: connection)
+    }
+
     func startSync(_ connection: BankConnection, secret: String) {
         guard let vault else { return }
         if connection.connector == .advanzia, !isDemo, !Self.isMagicDemoLogin(connection.loginName) {
@@ -309,19 +522,19 @@ extension AppModel {
         pendingLogin = nil
         // Statements only for an account of exactly this login: a stale value
         // would hand this login's PIN to another bank.
-        if let accountID = statementsAccountID,
-           allAccounts.first(where: { $0.id == accountID })?.connectionId != connection.id
-            || quietSyncConnectionID == connection.id {
-            statementsAccountID = nil
-        }
+        if ownAccount(statementsAccountID, of: connection) == nil { statementsAccountID = nil }
         let statementsFor = statementsAccountID
-        // "PostBox jetzt abrufen" only for exactly this login, never in an automatic sync
+        // "Postbox jetzt abrufen" only for exactly this login, never in an automatic sync
         if postboxConnectionID != connection.id || quietSyncConnectionID == connection.id {
             postboxConnectionID = nil
         }
         let postboxNow = postboxConnectionID != nil
+        // kept when another login syncs first (e.g. a scheduled one)
+        let accountOnly = ownAccount(syncAccountID, of: connection)
         let quiet = quietSyncConnectionID == connection.id
         syncingConnectionID = connection.id
+        syncingAccountID = statementsFor ?? accountOnly
+        syncVaultRevision = vaultRevision
         syncGeneration &+= 1
         Task {
             var started: SyncSession?
@@ -331,8 +544,10 @@ extension AppModel {
                     session = try vault.fetchAccountStatements(accountId: accountID, secret: secret, demo: isDemo)
                 } else if postboxNow {
                     session = try vault.fetchComdirectPostbox(connectionId: connection.id, secret: secret, demo: isDemo)
+                } else if let accountID = accountOnly {
+                    session = try vault.beginAccountSync(accountId: accountID, secret: secret, demo: isDemo)
                 } else if quiet {
-                    // no new approval in the background (e.g. the comdirect PostBox, #838)
+                    // no new approval in the background (e.g. the comdirect Postbox, #838)
                     session = try vault.beginQuietSync(connectionId: connection.id, secret: secret, demo: isDemo)
                 } else {
                     session = try vault.beginSync(connectionId: connection.id, secret: secret, demo: isDemo)
@@ -341,6 +556,10 @@ extension AppModel {
                 self.activeSession = session
                 let step = try await session.start()
                 guard self.activeSession === session else { return }  // skipped / cancelled meanwhile
+                // a TAN or skip answered meanwhile owns the sheet, unless the sync ended with .finished
+                if self.activeChallenge?.busy == true {
+                    guard case .finished = step else { return }
+                }
                 self.handle(step, connection: connection)
             } catch {
                 if let started, self.activeSession !== started { return }
@@ -373,40 +592,74 @@ extension AppModel {
         }
         switch step {
         case .needsChallenge(let c):
-            activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: false)
+            activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: false,
+                                              canSkipOrder: activeSession?.isFetching() ?? false)
             if c.kind == .decoupledPush || c.kind == .progress { schedulePoll(connection: connection, interval: c.pollIntervalSeconds) }
         case .stillWaiting(let c):
             if activeChallenge == nil {
-                activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: true)
+                activeChallenge = ActiveChallenge(connection: connection, challenge: c, waiting: true,
+                                                  canSkipOrder: activeSession?.isFetching() ?? false)
             } else {
                 activeChallenge?.challenge = c  // progress steps bring a new text
+                activeChallenge?.canSkipOrder = activeSession?.isFetching() ?? false
+                activeChallenge?.polling = false
                 activeChallenge?.waiting = true
                 activeChallenge?.busy = false
             }
             schedulePoll(connection: connection, interval: c.pollIntervalSeconds)
         case .finished(let s):
-            logSync(connectionID: connection.id, source: syncLogSource(for: connection.id), outcome: .ok,
+            // a scheduled sync of another login leaves a pending "<Konto> abrufen" alone
+            if account(syncAccountID, of: connection) != nil { syncAccountID = nil }
+            // what the bank would not give is no success (#1627)
+            logSync(connectionID: connection.id, source: syncLogSource(for: connection.id),
+                    outcome: s.warnings.isEmpty ? .ok : .partial,
+                    message: connection.connector == .tradeRepublic ? Self.syncLogMessage(s) : (s.warnings + s.hints).joined(separator: " / "),
                     imported: Int(s.transactionsImported))
             activeChallenge = nil
             syncingConnectionID = nil
             activeSession = nil
+            // Only a sync of the whole login in this vault tells the history's state: one account
+            // ("<Konto> abrufen", statements) leaves the history and its documents for later.
+            if syncingAccountID == nil, syncVaultRevision == vaultRevision {
+                historyIncomplete[connection.id] = s.historyIncomplete
+                    ? HistoryProgress(remaining: Int(s.historyRemaining), total: Int(s.historyTotal)) : nil
+            }
+            let statementsFetch = statementsAccountID != nil
             if let accountID = statementsAccountID {
                 statementsAccountID = nil
-                documentsVersion += 1
-                let n = max(0, accountDocuments(accountID).count - statementsCountBefore)
-                toast = n > 0
-                    ? String(localized: "\(connection.displayName): \(n) neue Kontoauszüge")
-                    : String(localized: "\(connection.displayName): keine neuen Kontoauszüge. Falls die Bank keine elektronischen Kontoauszüge per FinTS anbietet, lassen sie sich hier nicht abrufen.")
+                let before = statementsCountBefore
+                let name = connection.displayName
+                let warnings = s.warnings
+                let report = { [self] (unplaced: Int) in
+                    documentsVersion += 1
+                    let n = max(0, accountDocuments(accountID).count - before)
+                    var note = n > 0
+                        ? String(localized: "\(name): \(n) neue Kontoauszüge")
+                        : String(localized: "\(name): keine neuen Kontoauszüge. Falls die Bank keine elektronischen Kontoauszüge per FinTS anbietet, lassen sie sich hier nicht abrufen.")
+                    // a partial download or a failed placement must not look like a finished fetch
+                    if !warnings.isEmpty { note += " · " + warnings.joined(separator: " / ") }
+                    if unplaced > 0 { note += " · " + String(localized: "\(unplaced) Dokumente konnten keinem Konto zugeordnet werden.") }
+                    toast = note
+                }
+                if connection.connector == .bhw {
+                    // BHW: mailbox PDFs reach their account only once their text was read.
+                    Task { @MainActor in
+                        report(await self.placeBhwDocuments().failed)
+                    }
+                } else {
+                    report(0)
+                }
             } else if postboxConnectionID == connection.id {
                 postboxConnectionID = nil
                 documentsVersion += 1
-                toast = syncNotice(connection, s) + " · " + Self.postboxNote(s)
+                toast = syncNotice(connection, s) + " · " + Self.postboxNote(s, connection)
             } else {
                 let quiet = quietSyncConnectionID == connection.id
                 // scheduled syncs only speak up when something changed
-                if !quiet || s.transactionsImported > 0 || !s.newAccounts.isEmpty || !s.revokedAccounts.isEmpty {
-                    var note = syncNotice(connection, s) + Self.skippedArchivedNote(s)
-                    if let n = s.postboxDocuments, n > 0 { note += " · " + Self.postboxNote(s) }
+                if !quiet || s.transactionsImported > 0 || !s.newAccounts.isEmpty || !s.revokedAccounts.isEmpty
+                    || !s.warnings.isEmpty {
+                    var note = syncNotice(connection, s) + Self.skippedArchivedNote(s) + Self.historyNote(s)
+                    if let n = s.postboxDocuments, n > 0 { note += " · " + Self.postboxNote(s, connection) }
                     toast = note
                 }
                 if s.postboxDocuments.map({ $0 > 0 }) ?? false { documentsVersion += 1 }
@@ -414,6 +667,12 @@ extension AppModel {
             let wasQuiet = quietSyncConnectionID == connection.id
             quietSyncConnectionID = nil
             if wasQuiet { reloadAllInBackground() } else { reloadAll() }
+            // A regular BHW sync can bring mailbox PDFs too (automatic statements).
+            if connection.connector == .bhw && !statementsFetch {
+                Task { @MainActor in
+                    if await self.placeBhwDocuments().placed > 0 { self.documentsVersion += 1 }
+                }
+            }
             checkPendingAccountSelection()
             syncNextInQueue()
         }
@@ -436,15 +695,27 @@ extension AppModel {
                 return
             }
             guard let session = self.activeSession else { return }
+            if self.activeChallenge?.canSkipOrder == true { self.activeChallenge?.polling = true }
             do {
                 let step = try await session.poll()
                 guard self.activeSession === session else { return }  // skipped / cancelled meanwhile
+                if self.activeChallenge?.busy == true {
+                    // a TAN or skip answered meanwhile owns the sheet, unless the sync ended with .finished
+                    guard case .finished = step else { return }
+                }
                 self.handle(step, connection: connection)
             } catch {
                 guard self.activeSession === session else { return }
                 self.finishSync(error: error)
             }
         }
+    }
+
+    /// Consorsbank Online-Archiv (#1024): the approval dialog's link switches between the
+    /// app approval and a typed TAN ("TAN" / "APP", handled in `consorsbank_archive.rs`).
+    func switchApproval(_ word: String) {
+        pollTask?.cancel()
+        submitCode(word)
     }
 
     func submitCode(_ code: String) {
@@ -471,6 +742,25 @@ extension AppModel {
             do {
                 let step = try await session.submitCode(code: code)
                 // "Überspringen" while the code was on its way: drop the late answer
+                guard self.activeSession === session else { return }
+                self.handle(step, connection: ch.connection)
+            } catch {
+                guard self.activeSession === session else { return }
+                self.finishSync(error: error)
+            }
+        }
+    }
+
+    /// "TAN auslassen" (#1730): leaves out the order the bank wants a TAN for during the
+    /// fetch; the sync goes on with the rest and reports the order as a warning.
+    func skipOrder() {
+        guard let session = activeSession, let ch = activeChallenge, ch.canSkipOrder, !ch.busy else { return }
+        pollTask?.cancel()
+        activeChallenge?.busy = true
+        activeChallenge?.error = nil
+        Task {
+            do {
+                let step = try await session.skip()
                 guard self.activeSession === session else { return }
                 self.handle(step, connection: ch.connection)
             } catch {
@@ -526,8 +816,7 @@ extension AppModel {
         activeChallenge = nil
         pendingLogin = nil
         syncingConnectionID = nil
-        statementsAccountID = nil
-        postboxConnectionID = nil
+        clearSyncTargets()
         syncGeneration &+= 1
         resetSyncBatch()
         Task { await s?.cancel() }
@@ -552,12 +841,59 @@ extension AppModel {
         }
         statementsAccountID = nil
         postboxConnectionID = nil
+        // syncAccountID stays: the retry and the prompts below keep to the account
         syncingConnectionIDBeforeError = syncingConnectionID
         pollTask?.cancel()
         activeSession = nil
         activeChallenge = nil
         syncingConnectionID = nil
-        resetSyncBatch()
+        // Trade Republic or Kontist on its stored session alone (no PIN given, none stored) whose
+        // session expired (#1128): the core asks for the PIN/password, which only the PIN sheet
+        // takes (for Trade Republic it also offers the browser login). FNZ: a failed direct
+        // login with a saved PIN — rejected sign-in or changed portal — gets the same sheet
+        // with the browser fallback (#1863), otherwise no window could reach it again.
+        if let ce = error as? CoreError, retrySecret?.isEmpty ?? true,
+           let conn = connections.first(where: { $0.id == syncingConnectionIDBeforeError }) {
+            if [.tradeRepublic, .kontist].contains(conn.connector),
+               case .Authentication = ce, connectionStatus(conn.id)?.hasPin != true {
+                toast = describe(error)
+                pendingLogin = PendingLogin(connection: conn)
+                return
+            }
+            if conn.connector == .fnz {
+                var fallback = false
+                if case .Authentication = ce { fallback = true }
+                if case .Protocol = ce { fallback = true }
+                if fallback {
+                    toast = describe(error)
+                    pendingLogin = PendingLogin(connection: conn)
+                    return
+                }
+            }
+        }
+        // "Alle abrufen" (#1041): an error ends only this login. Its alert shows right away;
+        // the batch goes on once it is closed ("Überspringen"), retries this login, or ends.
+        if syncBatchTotal > 1, !Self.errorOpensPrompt(error),
+           let conn = connections.first(where: { $0.id == syncingConnectionIDBeforeError }) {
+            showError(String(localized: "Abruf von „\(conn.displayName)“ fehlgeschlagen"), describe(error)) { [weak self] in
+                guard let self, let c = self.connections.first(where: { $0.id == conn.id }) else { return }
+                self.requestSync(c)   // the batch goes on after it
+            }
+            let alternatives = productIDAlternatives(for: conn, error: error, secret: retrySecret)
+            if syncQueue.isEmpty {
+                errorAlternatives = alternatives
+            } else {
+                // macOS shows at most three buttons: Überspringen, one retry, Alle abbrechen.
+                // A rejected FinTS registration is retried with the other one, not the same.
+                if let alt = alternatives.last { errorRetry = nil; errorAlternatives = [alt] }
+                errorAlternatives.append((String(localized: "Alle abbrechen"), { [weak self] in self?.cancelAllSync() }))
+                errorCloseTitle = String(localized: "Überspringen")
+            }
+            errorOnClose = { [weak self] in self?.syncNextInQueue() }
+            return
+        }
+        // A prompt (browser login, setup form, retry with GiroCrab's registration) keeps
+        // the batch: done, it syncs this login and goes on; cancelled, it skips it.
         if let ce = error as? CoreError, case .BrowserLoginRequired(let m) = ce,
            let conn = connections.first(where: { $0.id == syncingConnectionIDBeforeError }) {
             toast = m
@@ -572,6 +908,7 @@ extension AppModel {
                 requestSync(conn)
                 return
             }
+            resetSyncBatch()
             showError(String(localized: "Abruf von „\(conn.displayName)“ fehlgeschlagen"),
                       String(localized: "Diese Version enthält keine FinTS-Registrierung von GiroCrab. Tragen Sie Ihre eigene Registrierung ein."))
             errorAlternatives = [(String(localized: "Eigene Registrierung eintragen …"), { [weak self] in self?.enterOwnProductID() })]
@@ -584,6 +921,7 @@ extension AppModel {
             setupRequest = SetupRequest(connection: conn, keys: keys)
             return
         }
+        resetSyncBatch()
         if let conn = connections.first(where: { $0.id == syncingConnectionIDBeforeError }) {
             showError(String(localized: "Abruf von „\(conn.displayName)“ fehlgeschlagen"), describe(error)) { [weak self] in
                 guard let self, let c = self.connections.first(where: { $0.id == conn.id }) else { return }

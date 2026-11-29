@@ -22,8 +22,11 @@ Sheet {
     property var revealed: ({})
     property var status: null
     property bool showAdvanced: false
-    /// comdirect via FinTS: PostBox through the bank's API as well (#838).
+    /// comdirect via FinTS: Postbox through the bank's API as well (#838).
     property bool postbox: false
+    /// Full fetch at the next sync (#1043): `max`, days, or "" for none.
+    property string fullHistory: ""
+    property string initialFullHistory: ""
 
     readonly property string kind: connection ? connection.connector : ""
     readonly property var descriptor: connection ? AppModel.descriptor(kind) : null
@@ -32,9 +35,9 @@ Sheet {
     /// comdirect logins can switch between FinTS and comdirect's own API.
     readonly property bool isComdirect: kind === "Comdirect"
         || (kind === "FinTsGeneric" && ["20041111", "20041133", "20041144", "20041155"].indexOf(connection.bank_code) >= 0)
-    readonly property bool usesPin: ["VolksbankKasselGoettingen", "Direkt1822", "FinTsGeneric", "Comdirect", "TradeRepublic", "Bunq", "Ibkr", "Easybank", "AlteLeipziger", "VolkswagenBank", "Uberspace", "Ffb", "FordMoney", "OpelDirektbank"].indexOf(kind) >= 0
+    readonly property bool usesPin: ["VolksbankKasselGoettingen", "Direkt1822", "FinTsGeneric", "Comdirect", "TradeRepublic", "Bunq", "Ibkr", "Easybank", "AlteLeipziger", "VolkswagenBank", "Uberspace", "Ffb", "FordMoney", "OpelDirektbank", "Bhw", "Kontist", "Monefit", "GoAndGrow"].indexOf(kind) >= 0
     /// ConnectionsUI.swift › ConnectionEditSheet: these portals take a password, not a PIN
-    readonly property bool usesPassword: ["Easybank", "AlteLeipziger", "Uberspace", "FordMoney", "OpelDirektbank"].indexOf(kind) >= 0
+    readonly property bool usesPassword: ["Easybank", "AlteLeipziger", "Uberspace", "FordMoney", "OpelDirektbank", "Bhw", "Kontist", "Monefit", "GoAndGrow"].indexOf(kind) >= 0
     /// AppModel+Rah.swift › usesRah10 (#460): the secret is the key file's password, the login is fixed.
     readonly property bool isRah10: !!connection && kind === "FinTsGeneric"
         && (AppModel.run(() => AppModel.core("connection_key", { connection_id: connection.id })) || "").endsWith(":rah10")
@@ -46,14 +49,16 @@ Sheet {
         case "FinTsGeneric": return ["fints.url." + connection.bank_code, "fints.product_id", "fints.product_version"]
         case "Comdirect": return ["comdirect.client_id", "comdirect.client_secret"]
         case "PayPal": return ["paypal.client_id", "paypal.client_secret", "paypal.environment"]
+        case "Kontist": return ["kontist.client_id", "kontist.client_secret"]
         case "Bunq": return ["bunq.environment"]
+        case "BitcoinCore": return ["bitcoin_core.datadir", "bitcoin_core.rpc_url"]
         case "EnableBanking": return ["enablebanking.application_id", "enablebanking.private_key_pem", "enablebanking.redirect_url"]
         default: return []
         }
     }
     // With GiroCrab's own registration built in, it is chosen in Settings, not per bank.
     readonly property var keys: AppModel.fintsBuiltinAvailable ? allKeys.filter(k => k !== "fints.product_id") : allKeys
-    /// comdirect via FinTS: the API credentials for the PostBox (#838), shown in its section.
+    /// comdirect via FinTS: the API credentials for the Postbox (#838), shown in its section.
     readonly property var postboxKeys: isComdirect && kind === "FinTsGeneric" ? ["comdirect.client_id", "comdirect.client_secret"] : []
     /// Optional power-user PSD2 credentials (collapsed "Erweitert" section).
     readonly property var advancedKeys: kind === "AmericanExpress"
@@ -66,8 +71,10 @@ Sheet {
         case "VolksbankKasselGoettingen": case "Direkt1822": case "FinTsGeneric": return "FinTS 3.0"
         case "Comdirect": return "comdirect REST-API"
         case "PayPal": return "PayPal REST-App"
+        case "Kontist": return "Kontist OAuth2-Client"
         case "Bunq": return "bunq API"
         case "Ibkr": return "Interactive Brokers Flex Web Service"
+        case "BitcoinCore": return "Bitcoin Core"
         default: return "Enable Banking (PSD2)"
         }
     }
@@ -94,6 +101,8 @@ Sheet {
         status = AppModel.connectionStatus(connection.id)
         storePin = status ? status.has_pin : false
         postbox = isComdirect && kind === "FinTsGeneric" ? AppModel.comdirectPostbox(connection.id) : false
+        fullHistory = AppModel.pendingFullHistory(connection.id)
+        initialFullHistory = fullHistory
         revealed = ({})
         showAdvanced = false
         const v = {}
@@ -111,8 +120,22 @@ Sheet {
         }
         values = v
     }
+    /// ConnectionsUI.swift › saveFullHistoryIfChanged: before anything that fetches, the next sync
+    /// must reach back as chosen (#1043). `force`: a fetch starts right away, so the shown period is
+    /// stored even when it is the one loaded: a full sync that finished while the sheet was open
+    /// has deleted the stored one.
+    function saveFullHistoryIfChanged(force) {
+        if (!force && fullHistory === initialFullHistory) return true
+        if (!AppModel.setFullHistory(connection.id, fullHistory)) return false
+        initialFullHistory = fullHistory
+        return true
+    }
+    /// False when the period of the next fetch was not stored (the error is shown, nothing else saved).
     function save() {
+        if (!saveFullHistoryIfChanged(false)) return false
         const l = isTR ? AppModel.core("normalize_phone_number", { input: login }) : login.trim()
+        // Advanzia: another login is another profile with its own session (AdvanziaConnectionSettingsState.save)
+        if (kind === "Advanzia" && l !== connection.login_name) AppModel.forgetWebCookies(connection.id)
         AppModel.updateConnection(connection.id, name, l)
         if (usesPin) {
             if (!storePin) AppModel.setConnectionPin(connection.id, null)
@@ -126,6 +149,7 @@ Sheet {
                 AppModel.setConnectionEnableBankingApp(connection.id, id, pem)
         }
         pin = ""
+        return true
     }
     function saveSettings(list) {
         for (const key of list) {
@@ -136,7 +160,44 @@ Sheet {
             if (v !== current) AppModel.saveSetting(key, v)
         }
     }
+    /// ConnectionsUI.swift › saveAll(thenSync:): the login's settings and the account selection,
+    /// saved together; a fetch only starts after the selection is stored (a switched-off
+    /// account must not be fetched).
+    function saveAll(thenSync) {
+        if (thenSync && !saveFullHistoryIfChanged(true)) return
+        if (!save()) return
+        const id = connection.id
+        selection.saveIfChanged((ok, message) => {
+            if (ok) {
+                const c = AppModel.connections.find(x => x.id === id)
+                if (thenSync && c) AppModel.requestSync(c)
+            } else {
+                AppModel.errorTitle = qsTr("Kontenauswahl nicht gespeichert")
+                AppModel.errorMessage = message
+            }
+        })
+        close()
+    }
     function current() { return AppModel.connections.find(c => c.id === connection.id) || connection }
+    /// The other save-and-go actions (log in, Postbox, reconnect, import): like `saveAll`, the
+    /// action starts only once the account selection is stored, never with the old one.
+    /// `fetches`: the action starts a fetch, so the shown period is stored even when unchanged
+    /// (like `saveAll(true)`); the statement import fetches nothing and passes false.
+    function saveThen(action, fetches) {
+        if (fetches && !saveFullHistoryIfChanged(true)) return
+        if (!save()) return
+        const id = connection.id
+        const fallback = current()
+        selection.saveIfChanged((ok, message) => {
+            // after the sheet has closed, as before (the action may open another sheet)
+            if (ok) Qt.callLater(() => action(AppModel.connections.find(x => x.id === id) || fallback))
+            else {
+                AppModel.errorTitle = qsTr("Kontenauswahl nicht gespeichert")
+                AppModel.errorMessage = message
+            }
+        })
+        close()
+    }
 
     /// PSD2 consent (PSD2Consent.swift): end date and stage.
     readonly property var consentEnd: status && status.consent_valid_until ? new Date(status.consent_valid_until) : null
@@ -160,7 +221,7 @@ Sheet {
     }
     ConfirmDialog {
         id: confirmRemove
-        heading: sheet.connection ? qsTr("„%1“ entfernen?").arg(sheet.connection.display_name) : ""
+        heading: sheet.connection ? qsTr("„%1“ entfernen?").arg(AppModel.masking(sheet.connection.display_name)) : ""
         message: qsTr("Alle Konten dieses Bankzugangs werden samt Buchungen, Belegen und gespeicherten Zugangsdaten aus dem Tresor gelöscht. Das lässt sich nicht widerrufen.")
         actionTitle: qsTr("Entfernen")
         onConfirmed: { const id = sheet.connection.id; sheet.close(); AppModel.removeConnection(id) }
@@ -179,8 +240,10 @@ Sheet {
         id: confirmClear
         /// "portal" (web-portal cookies) or "tradeRepublic" (stored session + browser cookies).
         property string kind: "tradeRepublic"
-        heading: qsTr("Sitzung löschen?")
-        message: qsTr("Beim nächsten Abruf müssen Sie sich erneut anmelden und die Anmeldung in der App Ihrer Bank bestätigen.")
+        // AdvanziaConnectionFields: „Lokale Sitzung löschen?“
+        heading: sheet.kind === "Advanzia" ? qsTr("Lokale Sitzung löschen?") : qsTr("Sitzung löschen?")
+        message: sheet.kind === "Advanzia" ? qsTr("Beim nächsten Abruf ist eine neue Anmeldung mit dem gewählten Freigabeverfahren erforderlich.")
+                                           : qsTr("Beim nächsten Abruf müssen Sie sich erneut anmelden und die Anmeldung in der App Ihrer Bank bestätigen.")
         actionTitle: qsTr("Sitzung löschen")
         onConfirmed: {
             if (kind === "portal") { AppModel.clearPortalSession(sheet.kind, sheet.connection.id); return }
@@ -194,7 +257,7 @@ Sheet {
         title: qsTr("CSV- oder PDF-Kontoauszug importieren …")
         nameFilters: [qsTr("Kontoauszüge (*.csv *.txt *.pdf)"), qsTr("Alle Dateien (*)")]
         currentFolder: StandardPaths.writableLocation(StandardPaths.DownloadLocation)
-        onAccepted: { sheet.save(); const c = sheet.current(); sheet.close(); AppModel.importStatement(c, selectedFile) }
+        onAccepted: { const file = selectedFile; sheet.saveThen(c => AppModel.importStatement(c, file), false) }
     }
 
     ColumnLayout {
@@ -204,7 +267,7 @@ Sheet {
             spacing: 10
             SymbolTile { symbol: sheet.connection ? sheet.connection.sf_symbol : ""; size: 34; tint: Theme.accent }
             ColumnLayout { spacing: 2; Layout.fillWidth: true
-                Text { text: sheet.connection ? sheet.connection.display_name : ""; font.pixelSize: Theme.body + 1; font.weight: Font.DemiBold; color: Theme.text }
+                Text { text: sheet.connection ? sheet.connection.display_name : ""; font.pixelSize: Theme.body + 1; font.weight: Font.DemiBold; color: Theme.text; Sensitive {} }
                 Text { text: sheet.descriptor ? sheet.descriptor.protocol : ""; font.pixelSize: Theme.caption; color: Theme.secondary } }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border }
@@ -222,10 +285,18 @@ Sheet {
                 SettingsFormSection {
                     title: qsTr("Zugang")
                     SettingsFormRow { label: qsTr("Anzeigename")
-                        TextField { text: sheet.name; onTextEdited: sheet.name = text; Layout.fillWidth: true; Layout.preferredWidth: 300 } }
+                        TextField { text: sheet.name; onTextEdited: sheet.name = text; Layout.fillWidth: true; Layout.preferredWidth: 300; Sensitive {} } }
+                    // why a new name may not show in the sidebar (#1467)
+                    Text {
+                        readonly property int ownLabels: sheet.connection ? AppModel.accountsWithOwnBankLabel(sheet.connection.id) : 0
+                        visible: ownLabels > 0
+                        Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: Theme.caption; color: Theme.secondary
+                        text: ownLabels === 1 ? qsTr("Ein Konto dieses Zugangs zeigt in der Seitenleiste einen eigenen Banknamen oder keinen (Kontoeinstellungen).")
+                            : qsTr("%1 Konten dieses Zugangs zeigen in der Seitenleiste einen eigenen Banknamen oder keinen (Kontoeinstellungen).").arg(ownLabels)
+                    }
                     SettingsFormRow { label: sheet.descriptor ? sheet.descriptor.login_label : qsTr("Benutzerkennung")
-                        TextField { text: sheet.login; onTextEdited: sheet.login = text; enabled: !sheet.isRah10; Layout.fillWidth: true; Layout.preferredWidth: 300 } }
-                    SettingsFormRow { visible: sheet.isTR && sheet.login !== ""; label: qsTr("Gespeichert als")
+                        TextField { text: sheet.login; onTextEdited: sheet.login = text; enabled: !sheet.isRah10; Layout.fillWidth: true; Layout.preferredWidth: 300; Sensitive {} } }
+                    SettingsFormRow { visible: sheet.isTR && sheet.login !== ""; label: qsTr("Gespeichert als"); personal: true
                               value: sheet.isTR && sheet.login !== "" ? AppModel.core("normalize_phone_number", { input: sheet.login }) : "" }
                     SettingsFormRow {
                         readonly property string blz: !sheet.connection ? "" : sheet.connection.bank_code !== "" ? sheet.connection.bank_code : (sheet.descriptor ? sheet.descriptor.bank_code : "")
@@ -233,7 +304,7 @@ Sheet {
                     }
                     CheckBox {
                         visible: sheet.usesPin
-                        text: sheet.isRah10 ? qsTr("Passwort im Tresor speichern") : sheet.kind === "Bunq" ? qsTr("API-Schlüssel im Tresor speichern") : sheet.kind === "Ibkr" ? qsTr("Flex-Query-ID im Tresor speichern") : sheet.usesPassword ? qsTr("Passwort im Tresor speichern") : qsTr("PIN im Tresor speichern")
+                        text: sheet.isRah10 ? qsTr("Passwort im Tresor speichern") : sheet.kind === "Bunq" ? qsTr("API-Schlüssel im Tresor speichern") : sheet.kind === "Ibkr" ? qsTr("Flex-Query-ID im Tresor speichern") : sheet.kind === "Bhw" ? qsTr("Anmeldedaten im Tresor speichern") : sheet.usesPassword ? qsTr("Passwort im Tresor speichern") : qsTr("PIN im Tresor speichern")
                         checked: sheet.storePin
                         onToggled: sheet.storePin = checked
                     }
@@ -242,7 +313,7 @@ Sheet {
                         Layout.fillWidth: true
                         echoMode: TextInput.Password
                         text: sheet.pin; onTextEdited: sheet.pin = text
-                        placeholderText: sheet.isRah10 ? qsTr("Passwort der Schlüsseldatei (leer = unverändert)") : sheet.status && sheet.status.has_pin ? qsTr("Gespeicherte PIN (leer = unverändert)") : (sheet.kind === "Ibkr" ? qsTr("Flex-Query-ID") : sheet.usesPassword ? qsTr("Passwort") : qsTr("PIN"))
+                        placeholderText: sheet.isRah10 ? qsTr("Passwort der Schlüsseldatei (leer = unverändert)") : sheet.kind === "Bhw" ? (sheet.status && sheet.status.has_pin ? qsTr("Gespeicherte Anmeldedaten (leer = unverändert)") : qsTr("Vorname;TT.MM.JJJJ;PLZ")) : sheet.status && sheet.status.has_pin ? qsTr("Gespeicherte PIN (leer = unverändert)") : (sheet.kind === "Ibkr" ? qsTr("Flex-Query-ID") : sheet.usesPassword ? qsTr("Passwort") : qsTr("PIN"))
                     }
                 }
                 SettingsFormSection {
@@ -256,7 +327,7 @@ Sheet {
                     Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: Theme.caption; color: Theme.secondary
                            text: qsTr("Melden Sie sich im Browser-Fenster mit Ihrem normalen Benutzernamen, Passwort und 2FA an. GiroCrab liest die Umsätze direkt aus dem Portal – es sind keine API-Schlüssel nötig. Die Sitzung bleibt für spätere Abrufe erhalten.") }
                     Button { text: qsTr("Anmelden && Abrufen"); highlighted: true
-                             onClicked: { sheet.save(); const c = sheet.current(); sheet.close(); AppModel.webLoginConnection = c } }
+                             onClicked: sheet.saveThen(c => { AppModel.webLoginConnection = c }, true) }
                     IconButton { symbol: "doc.badge.plus"; text: qsTr("CSV- oder PDF-Kontoauszug importieren …"); tint: Theme.accent
                                  onClicked: statementDialog.open() }
                     Button { text: qsTr("Web-Sitzung (Cookies) löschen …"); palette.buttonText: Theme.negative
@@ -267,8 +338,19 @@ Sheet {
                     visible: sheet.kind === "SchwaebischHall"
                     title: qsTr("Direkt-Login (Web-Session)")
                     Button { text: qsTr("Anmelden && Abrufen"); highlighted: true
-                             onClicked: { sheet.save(); const c = sheet.current(); sheet.close(); AppModel.webLoginConnection = c } }
+                             onClicked: sheet.saveThen(c => { AppModel.webLoginConnection = c }, true) }
                     Button { text: qsTr("Web-Sitzung (Cookies) löschen …"); palette.buttonText: Theme.negative
+                             onClicked: { confirmClear.kind = "portal"; confirmClear.open() } }
+                }
+                // AdvanziaConnectionFields (#935) without the saved password and release method: on
+                // Linux the user signs in and confirms in the browser window, nothing is filled in.
+                SettingsFormSection {
+                    visible: sheet.kind === "Advanzia"
+                    title: qsTr("Advanzia-Anmeldung")
+                    footer: qsTr("Melden Sie sich im Browser-Fenster bei Advanzia an und bestätigen Sie die Freigabe per SMS-Code oder in der Advanzia-App. GiroCrab speichert kein Passwort und trägt nichts ein; danach werden die Umsätze automatisch übernommen.")
+                    Button { text: qsTr("Anmelden && Abrufen"); highlighted: true
+                             onClicked: sheet.saveThen(c => { AppModel.webLoginConnection = c }, true) }
+                    Button { text: qsTr("Web-Sitzung löschen …"); palette.buttonText: Theme.negative
                              onClicked: { confirmClear.kind = "portal"; confirmClear.open() } }
                 }
                 SettingsFormSection {
@@ -294,11 +376,11 @@ Sheet {
                 }
                 SettingsFormSection {
                     visible: sheet.isComdirect && sheet.kind === "FinTsGeneric"
-                    title: qsTr("PostBox")
-                    footer: qsTr("Kontoauszüge, Finanzreport und Wertpapierabrechnungen aus der comdirect-PostBox, höchstens einmal pro Woche beim Abruf. Dafür sind Client-ID und Client-Secret der comdirect-API nötig und eine eigene Freigabe in der photoTAN-App. Wertpapierdokumente kommen ans Depot, die übrigen auf das erste Girokonto. Über das Kontextmenü in „Belege & PostBox“ lässt sich ein Dokument einem anderen Konto zuordnen.")
+                    title: qsTr("Postbox")
+                    footer: qsTr("Kontoauszüge, Finanzreport und Wertpapierabrechnungen aus der comdirect-Postbox, höchstens einmal pro Woche beim Abruf. Dafür sind Client-ID und Client-Secret der comdirect-API nötig und eine eigene Freigabe in der photoTAN-App. Wertpapierdokumente kommen ans Depot, die übrigen auf das erste Girokonto. Über das Kontextmenü in „Belege & Postbox“ lässt sich ein Dokument einem anderen Konto zuordnen.")
                     Repeater { model: sheet.postboxKeys; KeyField { required property string modelData; key: modelData } }
                     CheckBox {
-                        text: qsTr("PostBox über die Schnittstelle der Bank abrufen")
+                        text: qsTr("Postbox über die Schnittstelle der Bank abrufen")
                         checked: sheet.postbox
                         onToggled: {
                             // the switch needs the credentials stored
@@ -310,14 +392,31 @@ Sheet {
                     }
                     Button {
                         visible: sheet.postbox
-                        text: qsTr("PostBox jetzt abrufen")
+                        text: qsTr("Postbox jetzt abrufen")
                         enabled: AppModel.syncingConnectionID === null
-                        onClicked: { sheet.save(); const c = sheet.current(); sheet.close(); AppModel.fetchComdirectPostbox(c) }
+                        onClicked: sheet.saveThen(c => AppModel.fetchComdirectPostbox(c), true)
+                    }
+                }
+                // ConnectionsUI.swift › Section "Umsätze" (#1043)
+                SettingsFormSection {
+                    title: qsTr("Umsätze")
+                    footer: qsTr("Ein Zeitraum holt beim nächsten Abruf alle Umsätze daraus, auch für Konten, die schon Umsätze haben. Vorhandene Umsätze werden nicht doppelt angelegt. Für mehr als 90 Tage verlangen viele Banken eine TAN.")
+                    SettingsFormRow {
+                        label: qsTr("Beim nächsten Abruf")
+                        AppComboBox {
+                            readonly property var options: [{ id: "", title: qsTr("Ab dem neuesten Umsatz") }].concat(AppModel.historyOptionsWith(sheet.fullHistory))
+                            Layout.preferredWidth: 220 * Theme.textScale
+                            model: options
+                            textRole: "title"; valueRole: "id"
+                            currentIndex: options.findIndex(o => o.id === sheet.fullHistory)
+                            onActivated: sheet.fullHistory = currentValue
+                        }
                     }
                 }
                 SettingsFormSection {
                     title: qsTr("Kontenauswahl")
-                    AccountSelectionList { connection: sheet.visible ? sheet.connection : null }
+                    // saved by the sheet's own Speichern, so there is a single place to confirm (#720)
+                    AccountSelectionList { id: selection; connection: sheet.visible ? sheet.connection : null; showsSaveButton: false }
                 }
                 SettingsFormSection {
                     title: qsTr("Status")
@@ -352,7 +451,7 @@ Sheet {
                         visible: sheet.kind === "EnableBanking" && sheet.status !== null
                         symbol: "arrow.triangle.2.circlepath"; text: qsTr("Neu verbinden …"); tint: Theme.accent
                         ToolTip.text: qsTr("Neue Zustimmung bei der Bank erteilen (z. B. vor Ablauf oder um Konten hinzuzufügen oder zu entfernen).")
-                        onClicked: { sheet.save(); const c = sheet.connection; sheet.close(); AppModel.reconnect(c) }
+                        onClicked: sheet.saveThen(c => AppModel.reconnect(c), true)
                     }
                     Text { visible: sheet.kind === "EnableBanking" && sheet.status !== null; Layout.fillWidth: true; wrapMode: Text.WordWrap
                            font.pixelSize: Theme.caption; color: Theme.secondary
@@ -373,7 +472,7 @@ Sheet {
                     IconButton {
                         visible: sheet.isTR
                         symbol: "safari"; text: qsTr("Im Browser-Fenster anmelden …"); tint: Theme.accent
-                        onClicked: { sheet.save(); const c = sheet.current(); sheet.close(); AppModel.webLoginConnection = c }
+                        onClicked: sheet.saveThen(c => { AppModel.webLoginConnection = c }, true)
                     }
                 }
             }
@@ -385,10 +484,8 @@ Sheet {
             Button { text: qsTr("Bankzugang entfernen …"); palette.buttonText: Theme.negative; onClicked: confirmRemove.open() }
             Item { Layout.fillWidth: true }
             Button { text: qsTr("Abbrechen"); onClicked: sheet.close() }
-            Button { text: qsTr("Speichern && abrufen")
-                     onClicked: { sheet.save(); const id = sheet.connection.id; sheet.close()
-                                  const c = AppModel.connections.find(x => x.id === id); if (c) AppModel.requestSync(c) } }
-            Button { text: qsTr("Speichern"); highlighted: true; onClicked: { sheet.save(); sheet.close() } }
+            Button { text: qsTr("Speichern && abrufen"); onClicked: sheet.saveAll(true) }
+            Button { text: qsTr("Speichern"); highlighted: true; onClicked: sheet.saveAll(false) }
         }
     }
 
@@ -416,6 +513,7 @@ Sheet {
                 echoMode: kf.secret && !kf.isRevealed ? TextInput.Password : TextInput.Normal
                 text: sheet.values[kf.key] || ""
                 placeholderText: kf.label
+                Accessible.name: kf.label   // TextField(label, …).labelsHidden() (ff91866)
                 onTextEdited: sheet.setValue(kf.key, text)
             }
             IconButton {

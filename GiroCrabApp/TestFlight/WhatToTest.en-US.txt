@@ -1,12 +1,5 @@
-GiroCrab v0.8.5 (iOS Build under Version 0.7.5, Schema v27)
+What's new in Build 27 (v0.9.0):
 
-Note on the TestFlight version number:
-Because our development moves faster than Apple's version review for new release trains, the complete v0.8.5 release ships immediately as a new build under 0.7.5.
-
-What to test:
-- Built-in FinTS product registration & automatic encrypted vault backup before upgrade.
-- Tag filtering & analytics (#228, #777): Filter bookings by tags and analyze them in charts.
-- EquatePlus & per-holding currencies (#750, #625): New EquatePlus connector and native currency per holding.
-- Revolut OAuth popup (#289), ING Business (#721), Sparda Hannover (#619) & C24 categories (#763).
-- iOS Fix (#768): Paste Key sheet in Settings -> Security stays open reliably.
-- Performance & UI polish: ListCache (#760), split booking categories (#654), inline Analytics toggle (#757) and sidebar counts (#592).
+• Safer MoneyMoney imports: Custom categories and rules are preserved during database imports (`#1992`), and unnamed transactions with identical amounts on the same day are no longer dropped during CSV import (`#1995`).
+• Debit cards & connectors: Card accounts with statement/card-turnover feeds such as *Mastercard direkt* are handled as debit cards (`#967`), FordMoney fixed-term accounts are supported (`#1766`), and Volkswagen Bank timestamps/error context are refined (`#1081`).
+• Android snapshot: Core mandates and standing orders are mapped into the Android snapshot (`#1429`).

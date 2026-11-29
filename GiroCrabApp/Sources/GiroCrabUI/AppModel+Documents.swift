@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import SwiftUI
 import GiroCrabCore
 
@@ -23,7 +24,7 @@ extension AppModel {
     func setDocumentMirror(_ url: URL?) {
         if let url {
             documentMirrorPath = url.path
-            UserDefaults.standard.set(url.path, forKey: Self.mirrorDirKey)
+            AppDefaults.store.set(url.path, forKey: Self.mirrorDirKey)
             // Creating the folder (iCloud Drive can be slow) and resetting the
             // copy markers (vault mutex) stay off the main thread. `mirrorRunning`
             // keeps syncs from starting a copy in between.
@@ -44,7 +45,7 @@ extension AppModel {
         } else {
             documentMirrorPath = nil
             documentMirrorStatus = nil
-            UserDefaults.standard.removeObject(forKey: Self.mirrorDirKey)
+            AppDefaults.store.removeObject(forKey: Self.mirrorDirKey)
         }
     }
 
@@ -80,7 +81,7 @@ extension AppModel {
         runCore { try vault.setAutoStatements(accountId: account.id, enabled: on) }
     }
 
-    /// comdirect via FinTS: also fetch the PostBox through comdirect's API (#838).
+    /// comdirect via FinTS: also fetch the Postbox through comdirect's API (#838).
     func comdirectPostboxEnabled(_ connectionID: Int64) -> Bool {
         (try? vault?.comdirectPostboxEnabled(connectionId: connectionID)) ?? false
     }
@@ -90,29 +91,32 @@ extension AppModel {
         runCore { try vault.setComdirectPostbox(connectionId: connectionID, enabled: on) }
     }
 
-    /// "PostBox jetzt abrufen": syncs the login with the PostBox, however recent the last fetch.
+    /// "Postbox jetzt abrufen": syncs the login with the Postbox, however recent the last fetch.
     func fetchComdirectPostbox(_ connection: BankConnection) {
         guard syncingConnectionID == nil else { return }
         postboxConnectionID = connection.id
         requestSync(connection)
     }
 
-    // MARK: - Belege & PostBox
+    // MARK: - Belege & Postbox
 
     func accountDocuments(_ accountID: Int64) -> [DocumentInfo] {
         _ = documentsVersion
-        let f = DocumentFilter(accountId: accountID, docType: nil, search: nil, unlinkedOnly: false)
+        let f = DocumentFilter(accountId: accountID, docType: nil, search: nil, unlinkedOnly: false, connectionId: nil)
         return (try? vault?.listAllDocuments(filter: f)) ?? []
     }
 
     /// Connections whose bank delivers documents but whose retrieval is switched off, for the whole
-    /// list or (`accountFilter`) the one account on screen. "Belege & PostBox" explains why nothing new comes.
-    func connectionsWithDocumentsOff(accountFilter: Int64?) -> [BankConnection] {
+    /// list or (`accountFilter`) the one account on screen. "Belege & Postbox" explains why nothing new comes.
+    func connectionsWithDocumentsOff(accountFilter: Int64?, connectionFilter: Int64? = nil) -> [BankConnection] {
         var ids: Set<Int64>?
         if let accountFilter {
             guard accountFilter != Self.documentsWithoutAccount else { return [] }
             guard let cid = accountsByID[accountFilter]?.connectionId else { return [] }
             ids = [cid]
+        } else if let connectionFilter {
+            guard connectionFilter != Self.documentsWithoutAccount else { return [] }
+            ids = [connectionFilter]
         }
         return connections.filter { c in
             (ids?.contains(c.id) ?? true) && documentsOffConnectionIDs.contains(c.id)
@@ -120,10 +124,35 @@ extension AppModel {
     }
 
     func canFetchStatements(_ account: Account) -> Bool {
-        guard let c = account.connector, account.kind != .loan else { return false }
+        // BHW loans have statements in the mailbox too (annual statement of the loan).
+        guard let c = account.connector, account.kind != .loan || c == .bhw else { return false }
         // switched off per connection (bank connection dialog): the core would refuse it
         if let cid = account.connectionId, documentsOffConnectionIDs.contains(cid) { return false }
-        return [.volksbankKasselGoettingen, .direkt1822, .finTsGeneric, .easybank, .fordMoney, .opelDirektbank].contains(c)
+        return [.volksbankKasselGoettingen, .direkt1822, .finTsGeneric, .easybank, .fordMoney, .opelDirektbank, .bhw, .hanseaticBank, .ffb].contains(c)
+    }
+
+    /// BHW mailbox PDFs whose mailbox entry names no listed contract are stored without
+    /// an account; their text layer (PDFKit, which reads fonts the core's extractor cannot)
+    /// names the contract. Returns how many moved to an account and how many could not be
+    /// read or written (a PDF without text, or whose text names no contract, is no failure).
+    func placeBhwDocuments() async -> (placed: Int, failed: Int) {
+        guard let pin = pinVault() else { return (0, 0) }
+        let result = try? await pin.run { vault -> (placed: Int, failed: Int) in
+            var placed = 0
+            var failed = 0
+            for id in try vault.bhwUnplacedDocuments() {
+                // One failing document does not stop the others.
+                do {
+                    let data = try vault.getDocumentBytes(docId: id)
+                    guard let text = PDFDocument(data: data)?.string, !text.isEmpty else { continue }
+                    if try vault.placeBhwDocument(docId: id, text: text) != nil { placed += 1 }
+                } catch {
+                    failed += 1
+                }
+            }
+            return (placed, failed)
+        }
+        return result ?? (0, 1)
     }
 
     /// Explicit "Kontoauszüge abrufen": regular syncs never fetch statements (speed, no extra TAN).
@@ -183,17 +212,85 @@ extension AppModel {
         return (try? vault?.listDocumentsForBooking(bookingId: booking.id)) ?? []
     }
 
-    func allDocuments(search: String = "", unlinkedOnly: Bool = false, accountId: Int64? = nil, scope: DocumentsScope = .all) -> [DocumentInfo] {
+    func allDocuments(search: String = "", unlinkedOnly: Bool = false, accountId: Int64? = nil, connectionId: Int64? = nil, scope: DocumentsScope = .all) -> [DocumentInfo] {
         _ = documentsVersion
-        let withoutAccount = accountId == Self.documentsWithoutAccount
-        let f = DocumentFilter(accountId: withoutAccount ? nil : accountId, docType: nil, search: search.isEmpty ? nil : search, unlinkedOnly: unlinkedOnly)
+        let withoutAccount = accountId == Self.documentsWithoutAccount || connectionId == Self.documentsWithoutAccount
+        let f = DocumentFilter(accountId: accountId == Self.documentsWithoutAccount ? nil : accountId, docType: nil, search: search.isEmpty ? nil : search,
+                               unlinkedOnly: unlinkedOnly, connectionId: connectionId == Self.documentsWithoutAccount ? nil : connectionId)
         return ((try? vault?.listAllDocuments(filter: f)) ?? [])
             .filter { scope.includes($0) && (!withoutAccount || $0.accountId == nil) }
+    }
+
+    /// Bank connections to offer in the "Belege & Postbox" filter: those with at least one account.
+    var documentsFilterConnections: [BankConnection] {
+        let used = Set(accountsByID.values.compactMap(\.connectionId))
+        return connections.filter { used.contains($0.id) }
+    }
+
+    /// The account menu of "Belege & Postbox", narrowed to the chosen bank connection (#1042).
+    /// Archived (hidden) accounts are left out (#2015), except the one currently selected.
+    var documentsAccountSections: [AccountMenuSection] {
+        let cid = documentsConnectionFilter.flatMap { $0 == Self.documentsWithoutAccount ? nil : $0 }
+        return accountMenuSections.compactMap { section in
+            let accounts = section.accounts.filter {
+                ($0.id == documentsAccountFilter || !$0.isArchived) && (cid == nil || $0.connectionId == cid)
+            }
+            return accounts.isEmpty ? nil : AccountMenuSection(id: section.id, title: section.title, accounts: accounts)
+        }
+    }
+
+    /// Picks the bank connection of the document list. An account filter that does not belong to it
+    /// (or "Ohne Konto") is reset, otherwise the list would be empty.
+    func selectDocumentsConnection(_ id: Int64?) {
+        documentsConnectionFilter = id
+        guard let id, let account = documentsAccountFilter else { return }
+        if id == Self.documentsWithoutAccount || accountsByID[account]?.connectionId != id {
+            documentsAccountFilter = nil
+        }
     }
 
     func documentData(_ doc: DocumentInfo) -> Data? {
         try? vault?.getDocumentBytes(docId: doc.id)
     }
+
+    /// The documents of bookings dragged into another app (`BookingDragItem`), read off the main
+    /// thread when that app asks for them. Booking ids are per vault: `pin` is the vault the
+    /// drag started in, and nothing is read unless it is still the open one (before and after
+    /// reading). Stops before `BookingDragExport.documentByteLimit`; a document that cannot be
+    /// read is left out, the others still come along.
+    func dragDocuments(for bookingIDs: [Int64], from pin: VaultPin?) async -> [Int64: [BookingDragExport.Document]] {
+        guard !bookingIDs.isEmpty, let pin, isCurrent(pin) else { return [:] }
+        let limit = BookingDragExport.documentByteLimit
+        let read = try? await pin.run { vault -> [Int64: [BookingDragExport.Document]] in
+            var out: [Int64: [BookingDragExport.Document]] = [:]
+            var total = 0
+            for id in bookingIDs {
+                for doc in (try? vault.listDocumentsForBooking(bookingId: id)) ?? [] {
+                    guard total + Int(doc.sizeBytes) <= limit else { return out }
+                    guard let bytes = try? vault.getDocumentBytes(docId: doc.id) else { continue }
+                    total += bytes.count
+                    out[id, default: []].append(BookingDragExport.Document(
+                        fileName: doc.fileName, mimeType: doc.mimeType,
+                        title: doc.title.isEmpty ? nil : doc.title, data: bytes))
+                }
+            }
+            return out
+        }
+        guard isCurrent(pin) else { return [:] }
+        return read ?? [:]
+    }
+
+    #if os(macOS)
+    /// What a booking row drags: the row, or the multiple selection it belongs to, with the
+    /// documents of those that have any, from the vault open now (`dragDocuments`).
+    func dragItem(for booking: Booking) -> BookingDragItem {
+        let pin = pinVault()
+        return BookingDragItem(bookings: categorizeTargets(for: booking), accounts: accountsByID,
+                               allowed: { [weak self] in self?.exportAllowed == true }) { [weak self] ids in
+            await self?.dragDocuments(for: ids, from: pin) ?? [:]
+        }
+    }
+    #endif
 
     /// Marks documents read or unread (opened in the list, or by hand).
     func markDocumentsSeen(_ ids: [Int64], seen: Bool) {
@@ -205,7 +302,7 @@ extension AppModel {
         documentsVersion += 1
     }
 
-    /// Marks every unread document read (sidebar: „Belege & PostBox“).
+    /// Marks every unread document read (sidebar: „Belege & Postbox“).
     func markAllDocumentsSeen() {
         guard let vault else { return }
         runCore {
@@ -213,6 +310,23 @@ extension AppModel {
             unseenDocumentCount = Int(try vault.unseenDocumentCount())
         }
         documentsVersion += 1
+    }
+
+    func resortPortalDocuments(_ id: Int64) async {
+        guard let pin = pinVault() else { return }
+        do {
+            let result = try await pin.run { try $0.resortPortalDocuments(connectionId: id) }
+            guard isCurrent(pin) else { return }
+            let message = String(localized: "\(Int(result.resorted)) Dokumente neu einsortiert · \(Int(result.linked)) Buchungen verknüpft")
+            showToast(message)
+            logSync(connectionID: id, source: .manual, outcome: .ok, message: message)
+            if result.resorted > 0 || result.linked > 0 { documentsChanged() }
+        } catch {
+            guard isCurrent(pin) else { return }
+            let message = describe(error)
+            toast = message
+            logSync(connectionID: id, source: .manual, outcome: .error, message: message)
+        }
     }
 
     private func documentsChanged() {
@@ -234,17 +348,21 @@ extension AppModel {
             guard let data = try? Data(contentsOf: url) else { continue }
             runCore { _ = try vault.attachDocumentToBooking(bookingId: booking.id, fileName: url.lastPathComponent, bytes: data); n += 1 }
         }
-        if n > 0 { toast = String(localized: "\(n) Belege an „\(booking.merchantName)“ angehängt") }
+        if n > 0 {
+            showToast(String(localized: "\(n) Belege an „\(booking.merchantName)“ angehängt"), hiding: [booking.merchantName])
+        }
         documentsChanged()
         return true
     }
 
     /// Dropped anywhere: Rust matches amount/date/merchant (with PDFKit/Vision text as hint).
-    /// Files only, as in `attach`; false when there is none.
+    /// With `account` (the one chosen in "Belege & Postbox", #1967) only its bookings are
+    /// candidates and an unmatched file stays on it. Files only, as in `attach`; false when there is none.
     @discardableResult
-    func dropAnywhere(_ urls: [URL]) -> Bool {
+    func dropAnywhere(_ urls: [URL], account: Int64? = nil) -> Bool {
         let urls = urls.filter(\.isFileURL)
         guard !urls.isEmpty, let pin = pinVault() else { return false }
+        let account = account == Self.documentsWithoutAccount ? nil : account
         Task {
             var linked: [String] = []
             var unmatched = 0
@@ -257,7 +375,7 @@ extension AppModel {
                 let text = await ReceiptText.extract(data: data, fileName: fileName)
                 do {
                     // Parses the PDF and scores every booking: too slow for the main thread.
-                    if let hit = try await pin.run({ try $0.autoMatchDocument(fileName: fileName, bytes: data, textHint: text) }) {
+                    if let hit = try await pin.run({ try $0.autoMatchDocumentForAccount(fileName: fileName, bytes: data, textHint: text, accountId: account) }) {
                         linked.append(hit)
                     } else {
                         unmatched += 1
@@ -271,9 +389,13 @@ extension AppModel {
                 showError(String(localized: "Beleg konnte nicht zugeordnet werden"), describe(failure))
             }
             if !linked.isEmpty {
-                toast = String(localized: "Beleg zugeordnet: \(linked.joined(separator: ", "))")
+                showToast(String(localized: "Beleg zugeordnet: \(linked.joined(separator: ", "))"), hiding: linked)
             } else if unmatched > 0 {
-                toast = String(localized: "Kein passender Umsatz gefunden – in „Belege & PostBox“ abgelegt")
+                if let name = account.flatMap({ accountsByID[$0]?.name }) {
+                    showToast(String(localized: "Kein passender Umsatz gefunden – beim Konto „\(name)“ abgelegt"), hiding: [name])
+                } else {
+                    showToast(String(localized: "Kein passender Umsatz gefunden – in „Belege & Postbox“ abgelegt"))
+                }
             }
             documentsChanged()
         }
@@ -291,7 +413,7 @@ extension AppModel {
         var linked = false
         runCore { try vault.linkDocument(docId: doc.id, bookingId: booking?.id); linked = true }
         documentsChanged()
-        if linked && booking == nil { toast = String(localized: "Zuordnung aufgehoben") }
+        if linked && booking == nil { showToast(String(localized: "Zuordnung aufgehoben")) }
     }
 
     /// Moves a document to another account, or to none (#838).
@@ -320,7 +442,7 @@ extension AppModel {
         guard let url = writeTemporaryFile(for: doc) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.path, forType: .string)
-        toast = String(localized: "Pfad kopiert")
+        showToast(String(localized: "Pfad kopiert"))
     }
     #endif
 
@@ -358,7 +480,7 @@ extension AppModel {
         runCore {
             let n = try vault.exportDocuments(destDir: folder.path, docIds: ids ?? [], subfolder: subfolder ?? "")
             let target = subfolder.map { "\(folder.lastPathComponent)/\($0)" } ?? folder.lastPathComponent
-            toast = String(localized: "\(n) Belege nach „\(target)“ exportiert")
+            showToast(String(localized: "\(n) Belege nach „\(target)“ exportiert"), hiding: [target])
         }
     }
 }

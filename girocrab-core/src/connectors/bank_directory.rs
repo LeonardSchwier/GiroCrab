@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use super::enable_banking::{parse_aspsps, EnableBankingConnector};
-use super::fints_directory::{self, fold, FinTsBankInfo};
+use super::enable_banking::{EnableBankingConnector, parse_aspsps};
+use super::fints_directory::{self, FinTsBankInfo, fold};
 use crate::error::CoreError;
 use crate::i18n::tr;
 use crate::models::ConnectorKind;
@@ -99,7 +99,9 @@ pub fn psd2_catalog() -> Vec<Psd2Bank> {
         psd2("Revolut", "DE", "Revolut", None),
         tested(
             psd2("C24 Bank", "DE", "C24", None),
-            tr("Mit echtem Konto getestet: Girokonto, Gemeinschaftskonto und Tagesgeld-Pocket (auch ohne eigene IBAN); Abruf ohne TAN, Zustimmung 180 Tage."),
+            tr(
+                "Mit echtem Konto getestet: Girokonto, Gemeinschaftskonto und Tagesgeld-Pocket (auch ohne eigene IBAN); Abruf ohne TAN, Zustimmung 180 Tage.",
+            ),
         ),
         psd2("Tomorrow", "DE", "Tomorrow", None),
         psd2("Vivid Money", "DE", "Vivid Money", None),
@@ -116,6 +118,9 @@ pub fn psd2_catalog() -> Vec<Psd2Bank> {
         psd2("Hanseatic Bank", "DE", "Hanseatic Bank", None),
         psd2("Santander", "DE", "Santander", None),
         psd2("Commerzbank", "DE", "Commerzbank", None),
+        psd2("DKB (Deutsche Kreditbank)", "DE", "DKB", None),
+        psd2("ING Business", "DE", "ING Business", None),
+        psd2("Trade Republic", "DE", "Trade Republic", None),
         psd2("Raiffeisen Bank (Österreich)", "AT", "Raiffeisen", None),
         psd2("Erste Bank (Österreich)", "AT", "Erste Bank", None),
         psd2("Bank Austria", "AT", "Bank Austria", None),
@@ -135,6 +140,11 @@ fn own_api() -> Vec<(ConnectorKind, &'static str, &'static str)> {
             "advanzia mein.advanzia.com mastercard kreditkarte",
         ),
         (ConnectorKind::Comdirect, "comdirect", "comdirect"),
+        (
+            ConnectorKind::Edenred,
+            "Edenred",
+            "edenred ticket plus city card benefits essenszuschuss sachbezug gutschein",
+        ),
         (
             ConnectorKind::TradeRepublic,
             "Trade Republic",
@@ -163,14 +173,59 @@ fn own_api() -> Vec<(ConnectorKind, &'static str, &'static str)> {
             "ford money fordmoney fordbank tagesgeld festgeld",
         ),
         (
+            ConnectorKind::AirPlus,
+            "AirPlus Corporate Card",
+            "airplus air plus corporate card firmenkreditkarte kreditkarte business travel",
+        ),
+        (
+            ConnectorKind::HanseaticBank,
+            "Hanseatic Bank",
+            "hanseatic hanseaticbank hanseatic bank genialcard goldcard kreditkarte sparbrief tagesgeld festgeld",
+        ),
+        (
+            ConnectorKind::Bhw,
+            "BHW (Bausparen)",
+            "bhw mybhw bausparvertrag bausparen baufinanzierung darlehen",
+        ),
+        (
+            ConnectorKind::Kontist,
+            "Kontist",
+            "kontist geschäftskonto selbstständige freelancer solaris",
+        ),
+        (
             ConnectorKind::OpelDirektbank,
             "Opel Direktbank",
             "opel direktbank opelbank opel-direktbank stellantis tagesgeld festgeld",
         ),
         (
+            ConnectorKind::Bitcoin,
+            "Bitcoin-Wallet (xpub)",
+            "bitcoin btc krypto crypto kryptowährung wallet xpub ypub zpub hardware wallet mempool",
+        ),
+        (
+            ConnectorKind::Finpension,
+            "Finpension",
+            "finpension saeule 3a säule 3a freizuegigkeit freizügigkeit 1e schweiz vorsorge",
+        ),
+        (
             ConnectorKind::Ffb,
             "FFB (FIL Fondsbank)",
             "ffb fil fondsbank fidelity fondsdepot fonds vl sparplan",
+        ),
+        (
+            ConnectorKind::BitcoinCore,
+            "Bitcoin Core",
+            "bitcoin btc bitcoin core knoten node wallet krypto crypto",
+        ),
+        (
+            ConnectorKind::Monefit,
+            "Monefit SmartSaver",
+            "monefit smartsaver creditstar sparkonto tagesgeld",
+        ),
+        (
+            ConnectorKind::GoAndGrow,
+            "Go & Grow",
+            "go and grow goandgrow bondora sparkonto tagesgeld",
         ),
         (
             ConnectorKind::Uberspace,
@@ -191,6 +246,26 @@ fn own_api() -> Vec<(ConnectorKind, &'static str, &'static str)> {
             ConnectorKind::Quirion,
             "quirion",
             "quirion quirin privatbank depot",
+        ),
+        (
+            ConnectorKind::Sharinbox,
+            "Sharinbox (Société Générale)",
+            "sharinbox societe generale société générale sgmarkets mitarbeiteraktien employee shares aktien arbeitgeber",
+        ),
+        (
+            ConnectorKind::AxaShareplan,
+            "AXA Mitarbeiter Shareplan",
+            "axa shareplan mitarbeiter mitarbeiteraktien peeg employee savings plan",
+        ),
+        (
+            ConnectorKind::UnionInvestment,
+            "Union Investment",
+            "union investment unioninvest uniondepot union depot fonds meindepot genossenschaftliche",
+        ),
+        (
+            ConnectorKind::BerghausCie,
+            "Berghaus & Cie (Weindepot)",
+            "berghaus berghauscie cie wein weine weindepot weininvestment wine fine wine",
         ),
         (
             ConnectorKind::SchwaebischHall,
@@ -235,6 +310,13 @@ fn matches_all(haystack: &str, words: &[&str]) -> bool {
 const FINTS_ALIASES: &[(&str, &str)] = &[
     ("76030080", "dab bnp paribas"),
     ("50070439", "lufthansa mastercard"),
+    // flatexDEGIRO: former name "biw Bank für Investments und Wertpapiere" plus its brands
+    (
+        "10130800",
+        "vitrade biw bank flatexdegiro fur investments und wertpapiere",
+    ),
+    // custodian of these brokers; their customers log in with the Baader Stammnummer
+    ("70033100", "traders place finanzen net zero"),
 ];
 
 fn fints_result(b: FinTsBankInfo) -> BankSearchResult {
@@ -259,7 +341,11 @@ const FFB_BLZ: &str = "50021120";
 const FORD_BANK_BLZ: &str = "37021548";
 /// Opel Direktbank: its FinTS server offers no statements; served by its own web connector.
 const OPEL_DIREKTBANK_BLZ: &str = "50025000";
+/// Hanseatic Bank, no FinTS: served by its own connector (PSD2 stays in the catalog).
+const HANSEATIC_BLZ: &str = "20120700";
 const SCHWAEBISCH_HALL_BLZ: &str = "62220000";
+/// BHW Bausparkasse, no public FinTS: served by its own connector (myBHW portal).
+const BHW_BLZ: &str = "25410200";
 
 fn own_result(kind: ConnectorKind, name: &str) -> BankSearchResult {
     BankSearchResult {
@@ -336,8 +422,12 @@ pub fn search(
             out.push(fints_result(b));
         } else if blz == "70013000" {
             out.push(own_result(ConnectorKind::Fnz, "FNZ Bank"));
+        } else if blz == BHW_BLZ {
+            out.push(own_result(ConnectorKind::Bhw, "BHW (Bausparen)"));
         } else if blz == OPEL_DIREKTBANK_BLZ {
             out.push(own_result(ConnectorKind::OpelDirektbank, "Opel Direktbank"));
+        } else if blz == HANSEATIC_BLZ {
+            out.push(own_result(ConnectorKind::HanseaticBank, "Hanseatic Bank"));
         } else if blz == FORD_BANK_BLZ {
             out.push(own_result(ConnectorKind::FordMoney, "Ford Money"));
         } else if blz == FFB_BLZ {
@@ -360,24 +450,28 @@ pub fn search(
     }
 
     let words: Vec<&str> = q.split(' ').collect();
-    out.extend(
-        fints_directory::search(query, per_group_limit)
-            .into_iter()
-            .map(fints_result),
-    );
+    let mut fints: Vec<BankSearchResult> = fints_directory::search(query, per_group_limit)
+        .into_iter()
+        .map(fints_result)
+        .collect();
     for (blz, extra) in FINTS_ALIASES {
         let hit = words.iter().all(|w| extra.split(' ').any(|x| x == *w));
-        if hit && !out.iter().any(|r| r.blz == *blz) {
-            if let Some(b) = fints_directory::lookup(blz) {
-                out.push(fints_result(b));
-            }
+        if hit
+            && !fints.iter().any(|r| r.blz == *blz)
+            && let Some(b) = fints_directory::lookup(blz)
+        {
+            fints.push(fints_result(b));
         }
     }
     // comdirect by name: FinTS next to its own API (the FinTS directory
     // search above leaves it out, see `fints_directory::COMDIRECT_BLZ`)
     if matches_all("comdirect", &words) {
-        out.push(comdirect_fints_result());
+        fints.push(comdirect_fints_result());
     }
+    // aliases and the comdirect row come after the directory hits and can push the
+    // group past its limit: keep the directory matches, drop the appended rows.
+    fints.truncate(per_group_limit);
+    out.extend(fints);
     for (kind, name, extra) in own_api() {
         if matches_all(&format!("{} {}", fold(name), extra), &words) {
             out.push(own_result(kind, name));
@@ -455,9 +549,7 @@ impl Vault {
         if !country.is_empty()
             && !(country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase()))
         {
-            return Err(CoreError::InvalidInput {
-                message: "country must be a two-letter code".into(),
-            });
+            return Err(CoreError::invalid("country must be a two-letter code"));
         }
         let mut req = super::http_client()?
             .get("https://api.enablebanking.com/aspsps")
@@ -621,9 +713,11 @@ mod tests {
             assert!(!b.aspsp.is_empty() && !b.live);
         }
         assert_eq!(search_psd2_catalog("revolut".into()).len(), 2);
-        assert!(search_psd2_catalog("österreich erste".into())
-            .iter()
-            .all(|b| b.country == "AT"));
+        assert!(
+            search_psd2_catalog("österreich erste".into())
+                .iter()
+                .all(|b| b.country == "AT")
+        );
         // Amex / Amazon Visa keep their dedicated connectors
         let amex = c.iter().find(|b| b.name == "American Express").unwrap();
         assert_eq!(amex.connector, Some(ConnectorKind::AmericanExpress));
@@ -634,6 +728,8 @@ mod tests {
         let r = search("n26", vec![], 10);
         assert!(r.iter().all(|b| b.mode == BankAccessMode::Psd2));
         assert!(ids(&r).contains(&"psd2:DE:N26".to_string()));
+        let tr_res = search("trade republic", vec![], 10);
+        assert!(ids(&tr_res).contains(&"psd2:DE:Trade Republic".to_string()));
 
         let r = search("bunq", vec![], 10);
         assert_eq!(ids(&r), vec!["api:bunq"]);
@@ -659,18 +755,26 @@ mod tests {
 
         let r = search("sparkasse", vec![], 5);
         assert_eq!(r.len(), 5);
-        assert!(r
-            .iter()
-            .all(|b| b.mode == BankAccessMode::FinTs && b.url.starts_with("https://")));
+        assert!(
+            r.iter()
+                .all(|b| b.mode == BankAccessMode::FinTs && b.url.starts_with("https://"))
+        );
 
         let r = search("ING", vec![], 10);
-        assert!(r
-            .iter()
-            .any(|b| b.mode == BankAccessMode::FinTs && b.blz == "50010517"));
+        assert!(
+            r.iter()
+                .any(|b| b.mode == BankAccessMode::FinTs && b.blz == "50010517")
+        );
+        assert!(
+            r.iter()
+                .any(|b| b.mode == BankAccessMode::Psd2 && b.name == "ING Business")
+        );
         assert!(search("DKB", vec![], 5).iter().any(|b| b.blz == "12030000"));
-        assert!(search("volksbank", vec![], 5)
-            .iter()
-            .all(|b| b.mode == BankAccessMode::FinTs));
+        assert!(
+            search("volksbank", vec![], 5)
+                .iter()
+                .all(|b| b.mode == BankAccessMode::FinTs)
+        );
         assert!(search("postbank", vec![], 3).len() == 3);
         assert!(search("", vec![], 5).is_empty());
         assert!(search("zzzzqqq", vec![], 5).is_empty());
@@ -731,6 +835,26 @@ mod tests {
     }
 
     #[test]
+    fn baader_bank_is_found_by_its_brokers() {
+        for q in [
+            "baader",
+            "traders place",
+            "finanzen zero",
+            "finanzen.net zero",
+            "70033100",
+        ] {
+            let r = search(q, vec![], 12);
+            let b = r.iter().find(|b| b.blz == "70033100");
+            assert!(
+                b.is_some_and(
+                    |b| b.mode == BankAccessMode::FinTs && b.url == "https://fints.baaderbank.de"
+                ),
+                "{q}"
+            );
+        }
+    }
+
+    #[test]
     fn consorsbank_is_found_by_former_names() {
         for q in ["consors", "dab", "bnp paribas", "76030080"] {
             let r = search(q, vec![], 12);
@@ -759,6 +883,73 @@ mod tests {
     }
 
     #[test]
+    fn flatex_degiro_offers_fints_under_every_bank_code() {
+        for query in [
+            "flatex",
+            "flatexdegiro",
+            "degiro",
+            "vitrade",
+            "biw",
+            "biw bank",
+            "biw bank für investments und wertpapiere",
+            "10130800",
+            "30330800",
+            "DE11 1013 0800 1234 5678 90",
+        ] {
+            let r = search(query, vec![], 10);
+            let hit = r.iter().find(|b| b.mode == BankAccessMode::FinTs);
+            let hit = hit.unwrap_or_else(|| panic!("{query}: no FinTS row"));
+            assert_eq!(hit.url, fints_directory::FLATEX_FINTS_URL, "{query}");
+            assert!(
+                hit.name.starts_with("flatexDEGIRO"),
+                "{query}: {}",
+                hit.name
+            );
+        }
+        // neither the alias nor the superseded "biw Bank" table row is listed twice
+        for query in ["flatex", "biw", "biw bank"] {
+            assert_eq!(
+                search(query, vec![], 50)
+                    .iter()
+                    .filter(|b| b.blz == "10130800")
+                    .count(),
+                1,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn fints_group_stays_within_the_limit() {
+        // the directory fills the limit, the aliases must not add rows behind it
+        let fints = search("bank", vec![], 1)
+            .into_iter()
+            .filter(|b| b.mode == BankAccessMode::FinTs)
+            .collect::<Vec<_>>();
+        assert_eq!(fints.len(), 1, "bank with limit 1: {fints:?}");
+        // a query only the alias answers still finds the pinned institute
+        let r = search("biw bank", vec![], 1);
+        let hit = r.iter().find(|b| b.mode == BankAccessMode::FinTs);
+        assert_eq!(
+            r.iter().filter(|b| b.mode == BankAccessMode::FinTs).count(),
+            1
+        );
+        assert_eq!(
+            hit.map(|b| (b.blz.clone(), b.url.clone())).unwrap(),
+            (
+                "10130800".into(),
+                fints_directory::FLATEX_FINTS_URL.to_string()
+            )
+        );
+        // with room left, the alias row is still returned next to the directory hits
+        assert!(
+            search("biw bank", vec![], 10)
+                .iter()
+                .any(|b| b.blz == "10130800")
+        );
+    }
+
+    #[test]
     fn comdirect_by_name_lists_fints_once_without_a_bank_code() {
         let r = search("comdirect", vec![], 10);
         assert_eq!(ids(&r), vec!["fints:comdirect", "api:comdirect"]);
@@ -767,9 +958,11 @@ mod tests {
         assert_eq!(r[0].url, fints_directory::COMDIRECT_FINTS_URL);
         assert_eq!(r[0].name, r[1].name);
         // unrelated searches are unaffected
-        assert!(search("paypal", vec![], 10)
-            .iter()
-            .all(|b| b.id != "fints:comdirect"));
+        assert!(
+            search("paypal", vec![], 10)
+                .iter()
+                .all(|b| b.id != "fints:comdirect")
+        );
     }
 
     #[test]

@@ -13,14 +13,13 @@
 //! "before the first booking". "Kalibrieren" solves the equation the other way
 //! round: it picks the opening amount that yields a given current balance.
 //!
-//! Accounts whose balance comes from the bank ignore it, depots and loans have
-//! none. A cleared opening balance stays as a row with `NULL` cents, so a
+//! Accounts whose balance comes from the bank ignore it. Depots and loans
+//! managed by terms have none. A cleared opening balance stays as a row with `NULL` cents, so a
 //! vault merge does not bring an older value back.
 
 use std::collections::HashMap;
 
-use chrono::NaiveDate;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{CoreError, CoreResult};
 use crate::i18n::{tr, trf};
@@ -31,7 +30,8 @@ use crate::vault::Vault;
 /// A MoneyMoney import shows its accounts under their bank login right away,
 /// but until a sync takes one over (new `external_ref`) the bank has never
 /// reported a balance for it: it still counts as computed (#212).
-pub(crate) const DERIVED_SQL: &str = "a.deleted_ms IS NULL AND a.kind NOT IN ('brokerage', 'loan')
+pub(crate) const DERIVED_SQL: &str = "a.deleted_ms IS NULL AND a.kind <> 'brokerage'
+     AND (a.kind <> 'loan' OR (a.connection_id IS NULL AND a.external_ref GLOB 'offline-loan-*'))
      AND (a.connection_id IS NULL OR a.balance_derived = 1 OR a.external_ref LIKE 'moneymoney-db:%')";
 
 fn not_found(account_id: i64) -> CoreError {
@@ -41,7 +41,9 @@ fn not_found(account_id: i64) -> CoreError {
 }
 
 fn bank_balance() -> CoreError {
-    CoreError::invalid(tr("Der Saldo dieses Kontos kommt von der Bank. Ein Startsaldo gilt nur für Konten, deren Saldo GiroCrab aus den Umsätzen berechnet."))
+    CoreError::invalid(tr(
+        "Der Saldo dieses Kontos kommt von der Bank. Ein Startsaldo gilt nur für Konten, deren Saldo GiroCrab aus den Umsätzen berechnet.",
+    ))
 }
 
 fn normalize_date(date: &str) -> CoreResult<String> {
@@ -49,8 +51,8 @@ fn normalize_date(date: &str) -> CoreResult<String> {
     if d.is_empty() {
         return Ok(String::new());
     }
-    NaiveDate::parse_from_str(d, "%Y-%m-%d")
-        .map(|d| d.format("%Y-%m-%d").to_string())
+    jiff::civil::Date::strptime("%Y-%m-%d", d)
+        .map(crate::dates::iso)
         .map_err(|_| CoreError::invalid(trf("Ungültiges Datum: {0}", &[&d])))
 }
 
@@ -152,6 +154,17 @@ fn reset_to_sum(conn: &Connection, account_id: i64) -> CoreResult<()> {
         params![sum, last, account_id],
     )?;
     Ok(())
+}
+
+/// After an account stopped being a Sachwerte account or a manual loan, whose
+/// balance came from its items or loan terms: opening balance + Σ bookings,
+/// or Σ bookings without an opening balance.
+pub(crate) fn recompute(conn: &Connection, account_id: i64) -> CoreResult<()> {
+    if load(conn, account_id)?.is_some() {
+        refresh(conn, account_id)
+    } else {
+        reset_to_sum(conn, account_id)
+    }
 }
 
 /// Refreshes every account with an opening balance. Called after every import

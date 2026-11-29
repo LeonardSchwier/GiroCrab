@@ -29,6 +29,7 @@ pub mod assets;
 pub mod banking_gate;
 pub mod batch_csv;
 pub mod connectors;
+pub mod crypto;
 mod data_tables;
 mod dates;
 pub mod demo;
@@ -39,6 +40,7 @@ pub mod ebon;
 pub mod error;
 pub mod export;
 mod ffi;
+mod fnv;
 mod fsutil;
 pub mod i18n;
 pub mod iban;
@@ -57,8 +59,11 @@ pub mod payday_periods;
 pub mod payment_input;
 pub mod planned;
 pub mod planning;
+pub mod recipients;
 pub mod recurring;
+pub mod refunds;
 pub mod report_sanitizer;
+pub mod rule_exchange;
 pub mod rules;
 pub mod salary;
 mod schema;
@@ -70,6 +75,8 @@ pub mod standing_orders;
 pub mod suggestions;
 pub mod sync_log;
 mod sync_merge;
+#[cfg(unix)]
+mod sys;
 pub mod tags;
 pub mod tax_allowance;
 pub mod text;
@@ -82,11 +89,11 @@ pub mod wealth_optimizer;
 pub(crate) mod test_support;
 
 pub use connectors::{
-    bank_catalog, BankDescriptor, Challenge, ChallengeKind, SyncSession, SyncStep, TransferSession,
-    TransferStep,
+    BankDescriptor, Challenge, ChallengeKind, SyncSession, SyncStep, TransferSession, TransferStep,
+    bank_catalog,
 };
 pub use error::CoreError;
-pub use merchants::{resolve_merchant, FlowKind, MerchantInfo, MerchantKind, MerchantResolver};
+pub use merchants::{FlowKind, MerchantInfo, MerchantKind, MerchantResolver, resolve_merchant};
 pub use models::*;
 pub use money::{format_cents, parse_amount_to_cents};
 pub use vault::Vault;
@@ -105,7 +112,7 @@ pub fn fints_builtin_product_id_available() -> bool {
 /// Generates 32 random bytes for a new SQLCipher master key.
 /// The Swift side stores it in the Keychain behind Face ID / Touch ID.
 pub fn generate_master_key() -> Vec<u8> {
-    use rand::RngCore;
+    use rand::Rng;
     let mut key = vec![0u8; 32];
     rand::rng().fill_bytes(&mut key);
     key

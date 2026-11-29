@@ -54,11 +54,13 @@ fn parser_rejects_schema_status_dates_currency_and_conflicting_ids() {
     ] {
         assert!(parse_captures(&[raw]).is_err());
     }
-    assert!(parse_captures(&[
-        body("APPROVED", "same", "1", "TEST SHOP"),
-        body("APPROVED", "same", "2", "TEST SHOP")
-    ])
-    .is_err());
+    assert!(
+        parse_captures(&[
+            body("APPROVED", "same", "1", "TEST SHOP"),
+            body("APPROVED", "same", "2", "TEST SHOP")
+        ])
+        .is_err()
+    );
     assert!(parse_captures(&[]).is_err());
 }
 #[test]
@@ -231,24 +233,27 @@ fn two_vaults_and_two_logins_have_distinct_persistent_namespaces() {
 fn wrong_card_or_invalid_balance_does_not_partially_import() {
     let (v, id, _d) = setup();
     sync(&v, id, vec![body("APPROVED", "a", "-1", "TEST SHOP")], "-1").unwrap();
-    assert!(v
-        .clone()
-        .import_advanzia_capture(
+    assert!(
+        v.clone()
+            .import_advanzia_capture(
+                id,
+                "00000000-0000-4000-8000-000000000002".into(),
+                v.advanzia_profile(id).unwrap().profile_id,
+                vec![body("APPROVED", "b", "-2", "TEST SHOP")],
+                "-3".into(),
+                None
+            )
+            .is_err()
+    );
+    assert!(
+        sync(
+            &v,
             id,
-            "00000000-0000-4000-8000-000000000002".into(),
-            v.advanzia_profile(id).unwrap().profile_id,
             vec![body("APPROVED", "b", "-2", "TEST SHOP")],
-            "-3".into(),
-            None
+            "null"
         )
-        .is_err());
-    assert!(sync(
-        &v,
-        id,
-        vec![body("APPROVED", "b", "-2", "TEST SHOP")],
-        "null"
-    )
-    .is_err());
+        .is_err()
+    );
     assert_eq!(rows(&v).len(), 1);
     assert_eq!(v.list_accounts().unwrap()[0].balance_cents, -100);
 }
@@ -279,17 +284,18 @@ fn explicit_target_is_bound_atomically_and_existing_work_is_kept() {
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].id, target);
     assert_eq!(a[0].name, "Invented imported card");
-    assert!(v
-        .clone()
-        .import_advanzia_capture(
-            id,
-            BANK.into(),
-            v.advanzia_profile(id).unwrap().profile_id,
-            vec![body("APPROVED", "q", "-2", "TEST SHOP")],
-            "-2".into(),
-            Some(target)
-        )
-        .is_err());
+    assert!(
+        v.clone()
+            .import_advanzia_capture(
+                id,
+                BANK.into(),
+                v.advanzia_profile(id).unwrap().profile_id,
+                vec![body("APPROVED", "q", "-2", "TEST SHOP")],
+                "-2".into(),
+                Some(target)
+            )
+            .is_err()
+    );
     assert_eq!(rows(&v).len(), 1);
 }
 #[test]
@@ -314,9 +320,11 @@ async fn adapter_never_logs_in_or_fetches_without_browser() {
         s.start().await,
         Err(CoreError::BrowserLoginRequired { .. })
     ));
-    assert!(super::super::bank_catalog()
-        .iter()
-        .any(|b| b.kind == ConnectorKind::Advanzia));
+    assert!(
+        super::super::bank_catalog()
+            .iter()
+            .any(|b| b.kind == ConnectorKind::Advanzia)
+    );
     assert_eq!(
         ConnectorKind::from_str("advanzia"),
         Some(ConnectorKind::Advanzia)
@@ -331,17 +339,18 @@ fn changing_login_rotates_profile_and_rejects_the_previous_session() {
         .unwrap();
     let new = v.advanzia_profile(id).unwrap().profile_id;
     assert_ne!(old, new);
-    assert!(v
-        .clone()
-        .import_advanzia_capture(
-            id,
-            BANK.into(),
-            old,
-            vec![body("APPROVED", "p", "-1", "TEST SHOP")],
-            "-1".into(),
-            None
-        )
-        .is_err());
+    assert!(
+        v.clone()
+            .import_advanzia_capture(
+                id,
+                BANK.into(),
+                old,
+                vec![body("APPROVED", "p", "-1", "TEST SHOP")],
+                "-1".into(),
+                None
+            )
+            .is_err()
+    );
     assert!(rows(&v).is_empty());
 }
 #[test]
@@ -386,6 +395,74 @@ fn a_still_reported_hold_is_not_settled_and_old_snapshots_do_not_keep_it_alive()
     assert_eq!(v.advanzia_open_holds(id).unwrap().len(), 1);
     sync(&v, id, vec![h, p], "-10").unwrap();
     assert!(v.advanzia_open_holds(id).unwrap().is_empty());
+}
+#[test]
+fn a_hold_first_imported_with_its_posting_is_settled_after_it_disappears() {
+    assert_shared_import_is_settled(false);
+}
+#[test]
+fn a_legacy_same_day_posting_stored_before_its_hold_is_reconciled() {
+    assert_shared_import_is_settled(true);
+}
+fn assert_shared_import_is_settled(legacy_order: bool) {
+    let (v, id, _d) = setup();
+    let posting = body("APPROVED", "post", "-10", "Test Shop");
+    if legacy_order {
+        sync(&v, id, vec![posting.clone()], "-10").unwrap();
+    }
+    let mut snapshot: Value = serde_json::from_str(&posting).unwrap();
+    for hold in [
+        body("PENDING", "hold", "-10", "TEST SHOP"),
+        body("PENDING", "other-hold", "-20", "OTHER SHOP"),
+    ] {
+        snapshot["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::from_str::<Value>(&hold).unwrap()["transactions"][0].clone());
+    }
+    sync(&v, id, vec![snapshot.to_string()], "-10").unwrap();
+    assert_eq!(v.advanzia_open_holds(id).unwrap().len(), 2);
+    if legacy_order {
+        // Simulate rows first seen in one capture by a version that inserted
+        // the posting first. Set the timestamp explicitly across two sync calls.
+        v.db()
+            .unwrap()
+            .execute("UPDATE transactions SET imported_unix = 1794528000", [])
+            .unwrap();
+    }
+    let initial_rows = rows(&v);
+    let posting_index = if legacy_order { 0 } else { 2 };
+    let (posting_id, posting_key, _, _) = &initial_rows[posting_index];
+    assert!(posting_key.starts_with("advanzia-post-"));
+    snapshot["transactions"].as_array_mut().unwrap().remove(1);
+    for _ in 0..2 {
+        sync(&v, id, vec![snapshot.to_string()], "-10").unwrap();
+        let open = v.advanzia_open_holds(id).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].amount_cents, -2000);
+        let all_rows = rows(&v);
+        assert_eq!(all_rows.len(), 3);
+        assert_eq!(all_rows[posting_index].0, *posting_id);
+        assert!(all_rows[posting_index].3.is_none());
+        assert_eq!(all_rows.iter().filter(|row| row.3.is_some()).count(), 1);
+    }
+}
+#[test]
+fn a_posting_from_an_earlier_import_does_not_settle_a_newer_hold() {
+    let (v, id, _d) = setup();
+    let posting = body("APPROVED", "earlier-post", "-10", "TEST SHOP");
+    sync(&v, id, vec![posting.clone()], "-10").unwrap();
+    v.db()
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET imported_unix = imported_unix - 60",
+            [],
+        )
+        .unwrap();
+    let hold = body("PENDING", "new-hold", "-10", "TEST SHOP");
+    sync(&v, id, vec![posting.clone(), hold], "-10").unwrap();
+    sync(&v, id, vec![posting], "-10").unwrap();
+    assert_eq!(v.advanzia_open_holds(id).unwrap().len(), 1);
 }
 #[test]
 fn ambiguous_postings_do_not_settle_one_hold() {
@@ -500,9 +577,11 @@ fn authentication_method_is_persisted_per_connection_and_survives_import() {
 #[test]
 fn bank_picker_finds_the_supported_portal_without_claiming_all_mastercards() {
     for query in ["Advanzia", "mein.advanzia.com"] {
-        assert!(super::super::bank_directory::search(query, vec![], 10)
-            .iter()
-            .any(|bank| bank.connector == Some(ConnectorKind::Advanzia)));
+        assert!(
+            super::super::bank_directory::search(query, vec![], 10)
+                .iter()
+                .any(|bank| bank.connector == Some(ConnectorKind::Advanzia))
+        );
     }
     assert!(
         !super::super::bank_directory::search("Gebuehrenfrei", vec![], 10)
